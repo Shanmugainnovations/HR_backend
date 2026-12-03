@@ -213,9 +213,6 @@ def resolve_department_filter(department_input):
         for part in val_parts:
             if part in lower_target_terms:
                 return True
-        for term in lower_target_terms:
-            if term in val_str:
-                return True
         return False
 
     return {

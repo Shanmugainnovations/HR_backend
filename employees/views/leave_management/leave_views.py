@@ -319,8 +319,8 @@ def pending_leaves(request):
             target_depts = [department] if department and department != 'All' else (assigned_depts or [])
             if target_depts:
                 dept_ctx = resolve_department_filter(",".join(target_depts))
-                target_terms = dept_ctx['target_terms']
-                leaves = [l for l in leaves if any(t.lower() in (l.department or '').lower() or t.lower() in (l.department_id or '').lower() for t in target_terms)]
+                is_dept_match = dept_ctx['is_match']
+                leaves = [l for l in leaves if is_dept_match(l.department) or is_dept_match(l.department_id)]
 
         elif is_hod:
             # 2. HOD Level: View department leaves waiting for HOD approval
@@ -335,13 +335,13 @@ def pending_leaves(request):
             target_depts = assigned_depts or ([department] if department and department != 'All' else [])
             if target_depts:
                 dept_ctx = resolve_department_filter(",".join(target_depts))
-                target_terms = dept_ctx['target_terms']
+                is_dept_match = dept_ctx['is_match']
                 matching_emp_ids = dept_ctx['matching_employee_ids'] or set()
                 filtered = []
                 for l in leaves:
                     if matching_emp_ids and str(l.employee_id).strip() in matching_emp_ids:
                         filtered.append(l)
-                    elif any(t.lower() in (l.department or '').lower() or t.lower() in (l.department_id or '').lower() for t in target_terms):
+                    elif is_dept_match(l.department) or is_dept_match(l.department_id):
                         filtered.append(l)
                 leaves = filtered
             else:
@@ -363,13 +363,13 @@ def pending_leaves(request):
             target_depts = assigned_depts or ([department] if department and department != 'All' else [])
             if target_depts:
                 dept_ctx = resolve_department_filter(",".join(target_depts))
-                target_terms = dept_ctx['target_terms']
+                is_dept_match = dept_ctx['is_match']
                 matching_emp_ids = dept_ctx['matching_employee_ids'] or set()
                 filtered = []
                 for l in leaves:
                     if matching_emp_ids and str(l.employee_id).strip() in matching_emp_ids:
                         filtered.append(l)
-                    elif any(t.lower() in (l.department or '').lower() or t.lower() in (l.department_id or '').lower() for t in target_terms):
+                    elif is_dept_match(l.department) or is_dept_match(l.department_id):
                         filtered.append(l)
                 leaves = filtered
             else:
@@ -1669,11 +1669,11 @@ def sync_all_leave_balances(request):
     excel_synced_count = 0
     excel_emp_codes = set()
 
-    # 1. Sync from master Excel file 'EL and NH details updated 10.11.2026 to IT.xlsx' if exists
-    excel_path = '/Users/parthibanmurugan/Desktop/Live Projects/HR/EL and NH details updated 10.11.2026 to IT.xlsx'
+    # 1. Sync from master Excel file 'latestleave.xlsx' (or fallback) if exists
+    from django.conf import settings
+    excel_path = os.path.join(settings.BASE_DIR, 'latestleave.xlsx')
     if not os.path.exists(excel_path):
         excel_path = '/Users/parthibanmurugan/Desktop/Live Projects/HR/EL and NH details to IT main.xlsx'
-
     if os.path.exists(excel_path) and (not department_filter or department_filter == 'ALL'):
         try:
             import openpyxl
@@ -1687,6 +1687,8 @@ def sync_all_leave_balances(request):
                 if not val:
                     continue
                 code = str(val).strip()
+                if code.endswith('.0'):
+                    code = code[:-2]
                 excel_emp_codes.add(code)
                 name = ws.cell(r, 4).value
                 col5_val = ws.cell(r, 5).value
@@ -1713,7 +1715,7 @@ def sync_all_leave_balances(request):
                     'employee_name': name or (existing.get('employee_name') if existing else code),
                     'designation': desig or (existing.get('designation') if existing else ''),
                     'as_of_year': now.year,
-                    'source_file': source_filename,
+                    'source_file': os.path.basename(excel_path),
                     'eligible_entitlement': {
                         'EL': elig_el,
                         'NH': elig_nh,
@@ -1729,6 +1731,7 @@ def sync_all_leave_balances(request):
                     'leave_balances': {
                         'EL': pend_el,
                         'NH': pend_nh,
+                        'PH': pend_nh,
                         'SL': pend_sl,
                         'total_available': round(pend_el + pend_nh + pend_sl, 2)
                     },
