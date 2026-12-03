@@ -127,34 +127,19 @@ def submit_permission_request(request):
         employee_name = profile.get('employeeName') or data.get('employee_name') or employee_id
         raw_dept = profile.get('department') or data.get('department') or ''
 
-        from employees.views.common.utils import resolve_department_filter, get_request_user_approval_context
+        from employees.views.common.utils import (
+            get_request_user_approval_context,
+            get_profile_hr_role_and_depts,
+            get_department_hr_approvers,
+        )
 
         ctx = get_request_user_approval_context(request)
         caller_id = str(ctx.get('employee_id') or '').strip()
         is_self_request = (not caller_id) or (caller_id == str(employee_id).strip())
 
         dept_name = resolve_department_names(raw_dept) if raw_dept else ""
-        requester_role = ""
-        reg = Register.objects.filter(employee_id=str(employee_id).strip()).first()
-        if reg:
-            if not dept_name or dept_name == "Unassigned":
-                if reg.department:
-                    dept_name = resolve_department_names(reg.department)
-            if reg.role:
-                requester_role = str(reg.role).strip().upper()
-
-        p_roles = [str(profile.get('primaryRole') or '').strip().upper()]
-        add_r = profile.get('additionalRoles')
-        if isinstance(add_r, list):
-            p_roles.extend([str(r).strip().upper() for r in add_r if r])
-        elif add_r:
-            p_roles.append(str(add_r).strip().upper())
-        if 'HR-R-AVP' in p_roles:
-            requester_role = 'HR-R-AVP'
-        elif 'HR-R-HOD' in p_roles:
-            requester_role = 'HR-R-HOD'
-        elif 'HR-R-INC' in p_roles and requester_role not in {'HR-R-HOD', 'HOD', 'HR-R-AVP', 'AVP'}:
-            requester_role = 'HR-R-INC'
+        prof_info = get_profile_hr_role_and_depts(employee_id)
+        requester_role = (prof_info.get('role') if prof_info else '') or ''
 
         if is_self_request and requester_role not in {'HR-R-AVP', 'HR-R-HOD', 'HR-R-INC'}:
             requester_role = str(ctx.get('role_str') or requester_role).strip().upper()
@@ -162,38 +147,14 @@ def submit_permission_request(request):
         if not dept_name or dept_name == "Unassigned":
             dept_name = raw_dept if (raw_dept and not str(raw_dept).upper().startswith("DEPT")) else "General"
 
-        # Determine 3-tier initial status (Incharge -> HOD -> AVP)
-        # If department has no Incharge and no HOD, route directly to AVP
-        from django.db.models import Q
-
-        has_incharge = False
-        has_hod = False
+        # Determine 3-tier initial status (Incharge -> HOD -> AVP) using Global.backend_diagnostics_profile
         dept_to_check = raw_dept or dept_name
-        if dept_to_check:
-            resolved_info = resolve_department_filter(dept_to_check)
-            target_terms = resolved_info.get('target_terms', set()) or {dept_to_check}
-            q_dept = Q()
-            for t in target_terms:
-                if t:
-                    q_dept |= Q(department__icontains=t) | Q(assigned_departments__icontains=t)
-            matching_emp_ids = resolved_info.get('matching_employee_ids', set())
-            if matching_emp_ids:
-                q_dept |= Q(employee_id__in=matching_emp_ids)
+        approvers_info = get_department_hr_approvers(dept_to_check) if dept_to_check else {'has_incharge': False, 'has_hod': False}
+        has_incharge = approvers_info['has_incharge']
+        has_hod = approvers_info['has_hod']
 
-            inc_users = list(Register.objects.filter(
-                Q(role__in=['HR-R-INC', 'Incharge', 'INCHARGE']),
-                q_dept
-            ))
-            has_incharge = len(inc_users) > 0
-
-            hod_users = list(Register.objects.filter(
-                Q(role__in=['HR-R-HOD', 'HOD']),
-                q_dept
-            ))
-            has_hod = len(hod_users) > 0
-
-        is_req_hod = ctx.get('is_hod') or requester_role in {'HR-R-HOD', 'HOD'}
-        is_req_inc = ctx.get('is_incharge') or requester_role in {'HR-R-INC', 'INCHARGE', 'INC'}
+        is_req_hod = (requester_role in {'HR-R-HOD', 'HOD'}) or (is_self_request and ctx.get('is_hod'))
+        is_req_inc = (requester_role in {'HR-R-INC', 'INCHARGE', 'INC'}) or (is_self_request and ctx.get('is_incharge'))
 
         if is_req_hod:
             initial_status = 'Pending AVP'
@@ -449,8 +410,18 @@ def get_pending_permission_requests(request):
             else:
                 query["status"] = status_param
         elif status_param == 'All':
-            # No status constraint - return all statuses
-            pass
+            # Scope pending items in 'All' strictly to the caller's approval tier
+            if is_incharge and not (is_hod or is_avp or is_admin):
+                query["$or"] = [
+                    {"status": {"$in": ["Pending Incharge", "Pending", "Approved", "Rejected"]}},
+                    {"incharge_id": str(caller_id).strip()}
+                ]
+            elif is_hod and not (is_avp or is_admin):
+                query["status"] = {"$in": ["Pending HOD", "Pending", "Approved", "Rejected"]}
+            elif is_avp and not is_admin:
+                query["status"] = {"$in": ["Pending AVP", "Pending", "Approved", "Rejected"]}
+            else:
+                pass
         else:
             # Default to appropriate pending level
             if is_incharge and not (is_hod or is_admin):
@@ -632,23 +603,10 @@ def review_permission_request(request):
             update_fields["admin_remarks"] = admin_remarks
 
             if new_status == 'Approved':
-                # Check if department has HOD; if no HOD exists, forward directly to AVP
+                # Check if department has HOD in Global.backend_diagnostics_profile; if no HOD exists, forward directly to AVP
+                from employees.views.common.utils import get_department_hr_approvers
                 req_dept = perm_req.get('department_code') or perm_req.get('department')
-                has_hod = False
-                if req_dept:
-                    from employees.views.common.utils import resolve_department_filter
-                    from django.db.models import Q
-                    resolved_info = resolve_department_filter(req_dept)
-                    target_terms = resolved_info.get('target_terms', set()) or {req_dept}
-                    q_dept = Q()
-                    for t in target_terms:
-                        if t:
-                            q_dept |= Q(department__icontains=t) | Q(assigned_departments__icontains=t)
-                    hod_users = list(Register.objects.filter(
-                        Q(role__in=['HR-R-HOD', 'HOD']) | Q(role__icontains='HOD'),
-                        q_dept
-                    ))
-                    has_hod = any('AVP' not in (u.role or '').upper() for u in hod_users)
+                has_hod = get_department_hr_approvers(req_dept)['has_hod'] if req_dept else False
 
                 if has_hod:
                     resulting_status = 'Pending HOD'

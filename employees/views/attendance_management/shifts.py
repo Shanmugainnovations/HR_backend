@@ -266,6 +266,8 @@ def get_monthly_roster(request):
             print(f"Error filtering roster by department: {e}")
             # Fallback (don't fail entire request, just log error)
     from employees.models import Shift, Employee
+    from employees.views.common.utils import get_inactive_employee_ids
+    inactive_ids = get_inactive_employee_ids()
     all_shifts = {s.id: s for s in Shift.objects.all()}
     all_emp_names = {e.employee_id: e.name for e in Employee.objects.all()}
 
@@ -273,7 +275,9 @@ def get_monthly_roster(request):
     data = []
     for sch in schedule_values:
         s_obj = all_shifts.get(sch['shift_id'])
-        emp_id = sch['employee_id']
+        emp_id = str(sch['employee_id'])
+        if emp_id in inactive_ids:
+            continue
         data.append({
             'id': sch['id'],
             'employee': emp_id,

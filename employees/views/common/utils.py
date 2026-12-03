@@ -372,74 +372,154 @@ def get_active_user_employee_ids():
     return active_ids
 
 
+def _extract_hr_role_from_profile(prof):
+    """Extracts the highest-precedence HR role code from a Global.backend_diagnostics_profile doc."""
+    if not prof:
+        return ''
+    roles = []
+    if prof.get('primaryRole'):
+        roles.append(str(prof.get('primaryRole')).strip().upper())
+    add_r = prof.get('additionalRoles')
+    if isinstance(add_r, list):
+        roles.extend([str(r).strip().upper() for r in add_r if r])
+    elif add_r:
+        roles.append(str(add_r).strip().upper())
+
+    if 'SD-R-HR' in roles:
+        return 'SD-R-HR'
+    if 'HR-R-AVP' in roles:
+        return 'HR-R-AVP'
+    if 'HR-R-HOD' in roles:
+        return 'HR-R-HOD'
+    if 'HR-R-INC' in roles:
+        return 'HR-R-INC'
+    if 'HR-R-EMP' in roles:
+        return 'HR-R-EMP'
+    return ''
+
+
+def _is_profile_active(prof):
+    if not prof:
+        return False
+    if prof.get('is_active') is False:
+        return False
+    p_status = str(prof.get('status') or '').strip().lower()
+    if p_status in ['inactive', 'disabled', 'resigned', 'left']:
+        return False
+    return True
+
+
+def get_profile_hr_role_and_depts(employee_id, db=None):
+    """
+    Single source of truth: fetches HR role and assigned_departments directly from
+    Global.backend_diagnostics_profile (primaryRole / additionalRoles / assigned_departments / department).
+    """
+    emp_id = str(employee_id or '').strip()
+    if not emp_id:
+        return None
+    if db is None:
+        client = get_mongo_client()
+        if not client:
+            return None
+        db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+
+    prof = db['backend_diagnostics_profile'].find_one(
+        {'$or': [{'employeeId': emp_id}, {'employeeName': emp_id}]},
+        {'_id': 0, 'employeeId': 1, 'employeeName': 1, 'primaryRole': 1, 'additionalRoles': 1,
+         'department': 1, 'assigned_departments': 1, 'is_active': 1, 'status': 1}
+    )
+    if not prof:
+        return None
+
+    role = _extract_hr_role_from_profile(prof)
+    assigned = str(prof.get('assigned_departments') or '').strip()
+    home_dept = str(prof.get('department') or '').strip()
+    effective_depts = assigned if assigned and assigned.lower() not in ['none', 'unassigned'] else home_dept
+    return {
+        'employee_id': str(prof.get('employeeId') or emp_id).strip(),
+        'name': prof.get('employeeName') or emp_id,
+        'role': role,
+        'department': home_dept,
+        'assigned_departments': assigned,
+        'effective_departments': effective_depts,
+        'is_active': _is_profile_active(prof),
+        'profile': prof,
+    }
+
+
+def get_department_hr_approvers(dept_key, db=None):
+    """
+    Finds active HR Incharges (HR-R-INC) and HR HODs (HR-R-HOD) for a department
+    directly from Global.backend_diagnostics_profile.
+    """
+    if not dept_key:
+        return {'has_incharge': False, 'has_hod': False, 'incharges': [], 'hods': []}
+
+    if db is None:
+        client = get_mongo_client()
+        if not client:
+            return {'has_incharge': False, 'has_hod': False, 'incharges': [], 'hods': []}
+        db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+
+    resolved_info = resolve_department_filter(dept_key)
+    is_dept_match = resolved_info['is_match']
+
+    approver_docs = list(db['backend_diagnostics_profile'].find({
+        '$or': [
+            {'primaryRole': {'$in': ['HR-R-INC', 'HR-R-HOD']}},
+            {'additionalRoles': {'$in': ['HR-R-INC', 'HR-R-HOD']}}
+        ]
+    }, {'_id': 0, 'employeeId': 1, 'employeeName': 1, 'primaryRole': 1, 'additionalRoles': 1,
+        'department': 1, 'assigned_departments': 1, 'is_active': 1, 'status': 1}))
+
+    incharges = []
+    hods = []
+    for prof in approver_docs:
+        if not _is_profile_active(prof):
+            continue
+        hr_role = _extract_hr_role_from_profile(prof)
+        if hr_role not in ('HR-R-INC', 'HR-R-HOD'):
+            continue
+
+        raw_assigned = str(prof.get('assigned_departments') or '').strip()
+        raw_home = str(prof.get('department') or '').strip()
+        dept_source = raw_assigned if raw_assigned and raw_assigned.lower() not in ['none', 'unassigned'] else raw_home
+        if not (is_dept_match(dept_source) or is_dept_match(raw_home)):
+            continue
+
+        if hr_role == 'HR-R-INC':
+            incharges.append(prof)
+        elif hr_role == 'HR-R-HOD':
+            hods.append(prof)
+
+    return {
+        'has_incharge': len(incharges) > 0,
+        'has_hod': len(hods) > 0,
+        'incharges': incharges,
+        'hods': hods
+    }
+
+
 def get_request_user_hod_departments(request):
     """
     Identifies if the requester is an HOD, and returns:
     (is_hod, list_of_assigned_department_names)
     If Admin, HR, or non-HOD, returns (False, []).
     """
-    from employees.models import Register
-    from django.db.models import Q
-
-    auth_user_id = (
-        request.headers.get('auth-user-id') or
-        request.headers.get('X-Employee-ID') or
-        request.headers.get('auth_user_id') or
-        getattr(request, 'authenticated_employee_id', None) or
-        request.GET.get('auth_user_id') or
-        request.GET.get('userId') or
-        request.GET.get('employee_id') or
-        (getattr(request.user, 'employee_id', None) if hasattr(request, 'user') else None) or
-        (getattr(request.user, 'username', None) if hasattr(request, 'user') else None)
-    )
-
-    # Fallback to decode JWT token if header not explicitly passed
-    if not auth_user_id:
-        auth_header = request.headers.get('Authorization') or request.META.get('HTTP_AUTHORIZATION')
-        if auth_header:
-            from employees.token_utils import decode_employee_token
-            payload = decode_employee_token(auth_header)
-            if payload:
-                auth_user_id = payload.get('employee_id') or payload.get('aud')
-
-    if not auth_user_id:
+    ctx = get_request_user_approval_context(request)
+    if ctx['is_admin'] or not (ctx['is_hod'] or ctx['is_incharge'] or ctx['is_avp']):
         return False, []
-
-    user = Register.objects.filter(
-        Q(employee_id=str(auth_user_id).strip()) | Q(name=str(auth_user_id).strip())
-    ).first()
-    if not user:
-        return False, []
-
-    role = str(user.role or '').strip().upper()
-    is_admin = ('ADMIN' in role or role in ['HR', 'HR-ADMIN', 'SD-R-HR']) and not any(k in role for k in ['AVP', 'HOD', 'INC', 'INCHARGE'])
-    if is_admin:
-        return False, []
-
-    assigned = getattr(user, 'assigned_departments', '') or user.department or ''
-    if not assigned or str(assigned).strip() in ['Unassigned', '', 'None']:
-        return True, []
-
-    resolved = resolve_department_filter(assigned)
-    dept_map, _, _ = get_cached_reference_maps()
-
-    names = set()
-    for term in resolved.get('target_terms', []):
-        if term in dept_map:
-            names.add(dept_map[term])
-        elif not term.upper().startswith('DEPT'):
-            names.add(term)
-
-    return True, sorted(list(names))
+    return True, ctx['assigned_departments']
 
 
 def get_request_user_approval_context(request):
     """
-    Identifies the requester's role in the 3-Tier approval hierarchy (AVP > HOD > Incharge > Employee).
+    Identifies the requester's role in the 3-Tier approval hierarchy (AVP > HOD > Incharge > Employee)
+    directly from Global.backend_diagnostics_profile and JWT allowed-actions.
     Returns dict:
     {
         'employee_id': str,
-        'user': Register or None,
+        'user': SimpleNamespace/Register or None,
         'role_str': str,
         'is_avp': bool,
         'is_hod': bool,
@@ -448,6 +528,7 @@ def get_request_user_approval_context(request):
         'assigned_departments': list_of_names
     }
     """
+    from types import SimpleNamespace
     from employees.models import Register
     from django.db.models import Q
 
@@ -497,25 +578,33 @@ def get_request_user_approval_context(request):
             if isinstance(raw_actions, list):
                 token_actions = [str(a).strip().upper() for a in raw_actions if a]
 
-    matching_users = []
-    if auth_user_id:
-        matching_users = list(Register.objects.filter(
+    prof_info = get_profile_hr_role_and_depts(auth_user_id) if auth_user_id else None
+    if prof_info:
+        auth_user_id = prof_info['employee_id']
+        if prof_info['role']:
+            role_str = prof_info['role']
+        user = SimpleNamespace(
+            employee_id=prof_info['employee_id'],
+            name=prof_info['name'],
+            role=role_str,
+            department=prof_info['department'],
+            assigned_departments=prof_info['assigned_departments'],
+        )
+    elif auth_user_id:
+        # Fallback to Register only for pure system accounts without a Global profile
+        user = Register.objects.filter(
             Q(employee_id=str(auth_user_id).strip()) | Q(name=str(auth_user_id).strip())
-        ).order_by('-id'))
-        user = matching_users[0] if matching_users else None
+        ).order_by('-id').first()
         if user and user.role:
             role_str = str(user.role).strip().upper()
-            # If duplicate rows exist and latest row is Employee while another active approver row exists, prefer approver role
-            if role_str not in (HR_AVP_ROLES | HR_HOD_ROLES | HR_INC_ROLES | HR_ADMIN_ROLES):
-                for u_alt in matching_users[1:]:
-                    alt_role = str(u_alt.role or '').strip().upper()
-                    if alt_role in (HR_AVP_ROLES | HR_HOD_ROLES | HR_INC_ROLES | HR_ADMIN_ROLES):
-                        user = u_alt
-                        role_str = alt_role
-                        break
 
-    # If token carries explicit Global allowed-actions, strictly honor HR action codes
-    if token_actions:
+    # Role priority: Global profile HR role (when present) or explicit token allowed-actions
+    if prof_info and prof_info['role'] in (HR_ADMIN_ROLES | HR_AVP_ROLES | HR_HOD_ROLES | HR_INC_ROLES):
+        is_admin = role_str in HR_ADMIN_ROLES
+        is_avp = role_str in HR_AVP_ROLES and not is_admin
+        is_hod = role_str in HR_HOD_ROLES and not is_admin and not is_avp
+        is_incharge = role_str in HR_INC_ROLES and not is_admin and not is_avp and not is_hod
+    elif token_actions:
         if 'SD-R-HR' in token_actions:
             is_avp, is_hod, is_incharge, is_admin = False, False, False, True
         elif 'HR-R-AVP' in token_actions:
@@ -533,27 +622,24 @@ def get_request_user_approval_context(request):
         is_admin = role_str in HR_ADMIN_ROLES and not (is_avp or is_hod or is_incharge)
 
     assigned_names = []
-    if matching_users:
-        raw_assigned_parts = []
-        for u_item in matching_users:
-            val = getattr(u_item, 'assigned_departments', '') or ''
-            if val and str(val).strip() not in ['Unassigned', '', 'None']:
-                raw_assigned_parts.append(str(val).strip())
-        if not raw_assigned_parts and user:
-            fallback_dept = getattr(user, 'department', '') or ''
-            if fallback_dept and str(fallback_dept).strip() not in ['Unassigned', '', 'None']:
-                raw_assigned_parts.append(str(fallback_dept).strip())
-        assigned = ",".join(raw_assigned_parts)
-        if assigned:
-            resolved = resolve_department_filter(assigned)
-            dept_map, _, _ = get_cached_reference_maps()
-            names = set()
-            for term in resolved.get('target_terms', []):
-                if term in dept_map:
-                    names.add(dept_map[term])
-                elif not term.upper().startswith('DEPT'):
-                    names.add(term)
-            assigned_names = sorted(list(names))
+    assigned_raw = ''
+    if prof_info:
+        assigned_raw = prof_info['effective_departments']
+    elif user:
+        assigned_raw = getattr(user, 'assigned_departments', '') or getattr(user, 'department', '') or ''
+        if str(assigned_raw).strip() in ['Unassigned', '', 'None']:
+            assigned_raw = ''
+
+    if assigned_raw:
+        resolved = resolve_department_filter(assigned_raw)
+        dept_map, _, _ = get_cached_reference_maps()
+        names = set()
+        for term in resolved.get('target_terms', []):
+            if term in dept_map:
+                names.add(dept_map[term])
+            elif not term.upper().startswith('DEPT'):
+                names.add(term)
+        assigned_names = sorted(list(names))
 
     return {
         'employee_id': str(auth_user_id) if auth_user_id else '',
@@ -644,6 +730,9 @@ def is_admin_user(request):
         (getattr(request.user, 'employee_id', None) if hasattr(request, 'user') else None)
     )
     if auth_user_id:
+        prof_info = get_profile_hr_role_and_depts(auth_user_id)
+        if prof_info:
+            return prof_info['role'] in HR_ADMIN_ROLES
         from employees.models import Register
         user = Register.objects.filter(employee_id=str(auth_user_id).strip()).first()
         if user:

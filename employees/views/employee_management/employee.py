@@ -335,8 +335,9 @@ def get_all_employee_from_global(request):
         dept_ctx = resolve_department_filter(department_filter)
         query = dept_ctx['mongo_query']
 
-        from employees.views.common.utils import get_cached_reference_maps
+        from employees.views.common.utils import get_cached_reference_maps, get_inactive_employee_ids
         dept_map, desig_map, _ = get_cached_reference_maps()
+        inactive_ids = get_inactive_employee_ids()
 
         # ✅ Fetch all locally stored employees in a single query
         from employees.models import Employee, Department
@@ -370,7 +371,7 @@ def get_all_employee_from_global(request):
                 encoding_status = (
                     "Encoded" if local_employee_map[emp_id]["has_encoding"] else "No Encoding"
                 )
-                is_active = local_employee_map[emp_id]["is_active"]
+                is_active = local_employee_map[emp_id]["is_active"] and (emp_id not in inactive_ids)
             else:
                 encoding_status = "Not Found Locally"
                 is_active = False  # Default for missing local record

@@ -81,105 +81,83 @@ def get_approver_hierarchy(request):
                     if c:
                         dept_counts[c] = dept_counts.get(c, 0) + 1
 
-        # 3. Query AVPs, HODs, Incharges from Register
-        avp_records = Register.objects.filter(role__in=['HR-R-AVP', 'AVP'])
-        hod_records = Register.objects.filter(role__in=['HR-R-HOD', 'HOD'])
-        inc_records = Register.objects.filter(role__in=['HR-R-INC', 'Incharge', 'INCHARGE'])
+        # 3. Query AVPs, HODs, Incharges directly from Global.backend_diagnostics_profile (single source of truth)
+        from employees.views.common.utils import _extract_hr_role_from_profile, _is_profile_active
 
-        def _extract_approver_depts(record):
-            """Use assigned_departments when explicitly allocated; fall back to department only if unassigned."""
-            raw_assigned = str(getattr(record, 'assigned_departments', '') or '').strip()
-            raw_dept = str(getattr(record, 'department', '') or '').strip()
+        def _extract_profile_depts(p_doc):
+            raw_assigned = str(p_doc.get('assigned_departments') or '').strip()
+            raw_dept = str(p_doc.get('department') or '').strip()
             source = raw_assigned if raw_assigned and raw_assigned.lower() not in ['none', 'unassigned'] else raw_dept
             return {d.strip() for d in source.split(',') if d.strip()}
 
-        # Build Incharges
         incharges = []
-        seen_inc_eids = set()
-        for i in inc_records:
-            eid = str(i.employee_id or '').strip()
-            if not eid or eid in seen_inc_eids:
-                continue
-            seen_inc_eids.add(eid)
-
-            depts = _extract_approver_depts(i)
-
-            sup_hods = [x.strip() for x in str(i.supervising_hod_ids or '').split(',') if x.strip()]
-            parent_appr = str(i.parent_approver_id or '').strip()
-            prof = profile_map.get(eid, {})
-            home_dept = prof.get('department') or i.department or ''
-
-            incharges.append({
-                'id': i.id,
-                'employee_id': eid,
-                'name': prof.get('name') or i.name or 'Incharge',
-                'role': 'INCHARGE',
-                'primary_department_code': str(home_dept).split(',')[0].strip() if home_dept else '',
-                'departments': sorted(list(depts)),
-                'supervising_hod_ids': sup_hods,
-                'parent_approver_id': parent_appr,
-                'profileImage': prof.get('profileImage'),
-                'designation': prof.get('designation') or 'Incharge',
-                'email': prof.get('email') or '',
-                'mobile': prof.get('mobile') or '',
-            })
-
-        # Build HODs
         hods = []
-        seen_hod_eids = set()
-        for h in hod_records:
-            eid = str(h.employee_id or '').strip()
-            if not eid or eid in seen_hod_eids:
-                continue
-            seen_hod_eids.add(eid)
-
-            depts = _extract_approver_depts(h)
-
-            sup_incs = [x.strip() for x in str(h.supervising_incharge_ids or '').split(',') if x.strip()]
-            parent_appr = str(h.parent_approver_id or '').strip()
-            prof = profile_map.get(eid, {})
-            home_dept = prof.get('department') or h.department or ''
-
-            hods.append({
-                'id': h.id,
-                'employee_id': eid,
-                'name': prof.get('name') or h.name or 'Department Head',
-                'role': 'HOD',
-                'primary_department_code': str(home_dept).split(',')[0].strip() if home_dept else '',
-                'departments': sorted(list(depts)),
-                'supervising_incharge_ids': sup_incs,
-                'parent_approver_id': parent_appr,
-                'profileImage': prof.get('profileImage'),
-                'designation': prof.get('designation') or 'Head of Department',
-                'email': prof.get('email') or '',
-                'mobile': prof.get('mobile') or '',
-            })
-
-        # Build AVPs
         avps = []
-        seen_avp_eids = set()
-        for a in avp_records:
-            eid = str(a.employee_id or '').strip()
-            if not eid or eid in seen_avp_eids:
-                continue
-            seen_avp_eids.add(eid)
+        seen_eids = set()
 
-            depts = _extract_approver_depts(a)
+        if db is not None:
+            approver_profiles = list(db['backend_diagnostics_profile'].find({
+                '$or': [
+                    {'primaryRole': {'$in': ['HR-R-AVP', 'HR-R-HOD', 'HR-R-INC']}},
+                    {'additionalRoles': {'$in': ['HR-R-AVP', 'HR-R-HOD', 'HR-R-INC']}}
+                ]
+            }, {
+                '_id': 0, 'employeeId': 1, 'employeeName': 1, 'department': 1,
+                'assigned_departments': 1, 'primaryRole': 1, 'additionalRoles': 1,
+                'supervising_hod_ids': 1, 'supervising_incharge_ids': 1, 'parent_approver_id': 1,
+                'designation': 1, 'email': 1, 'mobileNumber': 1, 'profileImage': 1,
+                'is_active': 1, 'status': 1
+            }))
 
-            prof = profile_map.get(eid, {})
-            home_dept = prof.get('department') or a.department or ''
-            avps.append({
-                'id': a.id,
-                'employee_id': eid,
-                'name': prof.get('name') or a.name or 'Assistant Vice President',
-                'role': 'AVP',
-                'primary_department_code': str(home_dept).split(',')[0].strip() if home_dept else '',
-                'departments': sorted(list(depts)),
-                'profileImage': prof.get('profileImage'),
-                'designation': prof.get('designation') or 'Assistant Vice President',
-                'email': prof.get('email') or '',
-                'mobile': prof.get('mobile') or '',
-            })
+            for ap in approver_profiles:
+                eid = str(ap.get('employeeId') or '').strip()
+                if not eid or eid in seen_eids or not _is_profile_active(ap):
+                    continue
+                hr_role = _extract_hr_role_from_profile(ap)
+                if hr_role not in ('HR-R-AVP', 'HR-R-HOD', 'HR-R-INC'):
+                    continue
+                seen_eids.add(eid)
+
+                prof = profile_map.get(eid, {})
+                home_dept = prof.get('department') or ap.get('department') or ''
+                depts = _extract_profile_depts(ap)
+                common_item = {
+                    'id': eid,
+                    'employee_id': eid,
+                    'name': prof.get('name') or ap.get('employeeName') or eid,
+                    'primary_department_code': str(home_dept).split(',')[0].strip() if home_dept else '',
+                    'departments': sorted(list(depts)),
+                    'profileImage': prof.get('profileImage') or ap.get('profileImage'),
+                    'email': prof.get('email') or ap.get('email') or '',
+                    'mobile': prof.get('mobile') or ap.get('mobileNumber') or '',
+                }
+
+                if hr_role == 'HR-R-INC':
+                    sup_hods = [x.strip() for x in str(ap.get('supervising_hod_ids') or '').split(',') if x.strip()]
+                    parent_appr = str(ap.get('parent_approver_id') or '').strip()
+                    incharges.append({
+                        **common_item,
+                        'role': 'INCHARGE',
+                        'supervising_hod_ids': sup_hods,
+                        'parent_approver_id': parent_appr,
+                        'designation': prof.get('designation') or 'Incharge',
+                    })
+                elif hr_role == 'HR-R-HOD':
+                    sup_incs = [x.strip() for x in str(ap.get('supervising_incharge_ids') or '').split(',') if x.strip()]
+                    parent_appr = str(ap.get('parent_approver_id') or '').strip()
+                    hods.append({
+                        **common_item,
+                        'role': 'HOD',
+                        'supervising_incharge_ids': sup_incs,
+                        'parent_approver_id': parent_appr,
+                        'designation': prof.get('designation') or 'Head of Department',
+                    })
+                elif hr_role == 'HR-R-AVP':
+                    avps.append({
+                        **common_item,
+                        'role': 'AVP',
+                        'designation': prof.get('designation') or 'Assistant Vice President',
+                    })
 
         # 4. Construct complete 4-tier tree: AVP -> HOD -> Incharge -> Departments
         # Helper to construct an HOD sub-tree
