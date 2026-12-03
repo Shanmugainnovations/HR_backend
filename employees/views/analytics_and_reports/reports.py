@@ -117,6 +117,8 @@ def roster_attendance_report(request):
         if not dept_ctx['is_filtered'] or "Unassigned" in dept_ctx['target_terms']:
             for emp in active_employees:
                 emp_id_str = str(emp.employee_id)
+                if emp_id_str in inactive_ids or emp_id_str not in active_employee_ids:
+                    continue
                 if target_emp_id and emp_id_str != str(target_emp_id).strip():
                     continue
                 if emp_id_str not in employees_data:

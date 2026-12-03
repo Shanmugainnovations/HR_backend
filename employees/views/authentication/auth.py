@@ -189,9 +189,43 @@ def registration(request):
 
             approvers_only = request.GET.get('approvers_only') == 'true'
             if approvers_only:
-                raw_users = list(Register.objects.filter(
-                    role__in=['HR-R-HOD', 'HR-R-AVP', 'HR-R-INC']
-                ).order_by('-id').values())
+                from employees.views.common.utils import get_mongo_client, _extract_hr_role_from_profile, _is_profile_active
+                _client = get_mongo_client()
+                _global_db = _client[os.getenv("GLOBAL_DB_NAME", "Global")] if _client else None
+                approver_list = []
+                if _global_db is not None:
+                    global_approvers = list(_global_db['backend_diagnostics_profile'].find({
+                        '$or': [
+                            {'primaryRole': {'$in': ['HR-R-HOD', 'HR-R-AVP', 'HR-R-INC']}},
+                            {'additionalRoles': {'$in': ['HR-R-HOD', 'HR-R-AVP', 'HR-R-INC']}}
+                        ]
+                    }, {
+                        '_id': 0, 'employeeId': 1, 'employeeName': 1, 'department': 1,
+                        'assigned_departments': 1, 'primaryRole': 1, 'additionalRoles': 1,
+                        'parent_approver_id': 1, 'supervising_hod_ids': 1, 'supervising_incharge_ids': 1,
+                        'is_active': 1, 'status': 1
+                    }))
+                    seen_emp = set()
+                    for ga in global_approvers:
+                        emp_id = str(ga.get('employeeId') or '').strip()
+                        if not emp_id or emp_id in seen_emp or not _is_profile_active(ga):
+                            continue
+                        detected_role = _extract_hr_role_from_profile(ga)
+                        if detected_role not in ['HR-R-HOD', 'HR-R-AVP', 'HR-R-INC']:
+                            continue
+                        seen_emp.add(emp_id)
+                        approver_list.append({
+                            'id': emp_id,
+                            'employee_id': emp_id,
+                            'name': ga.get('employeeName') or emp_id,
+                            'role': detected_role,
+                            'department': ga.get('department') or '',
+                            'assigned_departments': ga.get('assigned_departments') or '',
+                            'parent_approver_id': ga.get('parent_approver_id') or '',
+                            'supervising_hod_ids': ga.get('supervising_hod_ids') or '',
+                            'supervising_incharge_ids': ga.get('supervising_incharge_ids') or '',
+                        })
+                return Response(approver_list, status=200)
             else:
                 raw_users = list(Register.objects.all().order_by('-id').values())
 
@@ -277,6 +311,29 @@ def registration(request):
             user_id = request.data.get('id')
             employee_id = request.data.get('employee_id')
             name = request.data.get('name')
+
+            # Fast-path for Approver Allocation: update Global.backend_diagnostics_profile directly as single source of truth
+            if 'assigned_departments' in request.data and employee_id:
+                from employees.views.common.utils import get_mongo_client
+                emp_str = str(employee_id).strip()
+                _client = get_mongo_client()
+                if _client:
+                    _global_db = _client[os.getenv("GLOBAL_DB_NAME", "Global")]
+                    profile_set = {
+                        'assigned_departments': str(request.data.get('assigned_departments') or '')
+                    }
+                    for hf in ('parent_approver_id', 'supervising_hod_ids', 'supervising_incharge_ids'):
+                        if hf in request.data:
+                            profile_set[hf] = str(request.data.get(hf) or '')
+                    _global_db['backend_diagnostics_profile'].update_one(
+                        {'$or': [{'employeeId': emp_str}, {'employeeId': int(emp_str) if emp_str.isdigit() else -1}]},
+                        {'$set': profile_set}
+                    )
+                users_col.update_many(
+                    {'employee_id': emp_str},
+                    {'$set': {'assigned_departments': str(request.data.get('assigned_departments') or '')}}
+                )
+                return Response({"message": "Approver departments updated successfully in profile", "id": emp_str}, status=200)
 
             user = None
             if user_id:
@@ -728,57 +785,56 @@ def set_employee_password(request):
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
 def get_user_profile(request, employee_id):
-    """Fetch assigned departments, role, and profile info for a user."""
+    """Fetch assigned departments, role, and profile info directly from Global.backend_diagnostics_profile."""
     try:
+        from employees.views.common.utils import get_profile_hr_role_and_depts
         emp_str = str(employee_id).strip()
-        mongo_uri = os.getenv("GLOBAL_DB_HOST")
-        global_db_name = os.getenv("GLOBAL_DB_NAME", "Global")
-        hr_db_name = os.getenv("HR_DB_NAME", "HR")
+        prof_info = get_profile_hr_role_and_depts(emp_str)
 
-        dept = ""
-        role = ""
-        name = ""
+        if prof_info:
+            final_role = prof_info['role'] or 'HR-R-EMP'
+            dept = prof_info['department']
+            assigned_depts = prof_info['effective_departments']
+            name = prof_info['name']
+            assigned_names = resolve_department_names(assigned_depts)
+            home_names = resolve_department_names(dept)
+            is_dept_supervisor = final_role in {'HR-R-HOD', 'HR-R-AVP', 'HR-R-INC'}
 
-        if mongo_uri:
-            client = MongoClient(mongo_uri)
-            # 1. Check HR employees_register
-            hr_user = client[hr_db_name]['employees_register'].find_one({
-                '$or': [{'employee_id': emp_str}, {'employee_id': int(emp_str) if emp_str.isdigit() else -1}]
-            })
-            if hr_user:
-                dept = hr_user.get('department') or ''
-                role = hr_user.get('role') or ''
-                name = hr_user.get('name') or ''
-
-            # 2. Check Global profile
-            g_user = client[global_db_name]['backend_diagnostics_profile'].find_one({
-                '$or': [{'employeeId': emp_str}, {'employeeId': int(emp_str) if emp_str.isdigit() else -1}]
-            })
-            if g_user:
-                if not dept:
-                    dept = g_user.get('department') or ''
-                if not name:
-                    name = g_user.get('employeeName') or g_user.get('name') or ''
-                if not role:
-                    role = g_user.get('primaryRole') or ''
+            return Response({
+                "employee_id": prof_info['employee_id'],
+                "name": name,
+                "role": final_role,
+                "department": assigned_depts if is_dept_supervisor else dept,
+                "department_name": assigned_names if is_dept_supervisor else home_names,
+                "assigned_departments": assigned_depts,
+                "assigned_department_names": assigned_names,
+            }, status=200)
 
         from employees.models import Register
         reg_user = Register.objects.filter(employee_id=emp_str).first()
-        if not reg_user and name:
-            reg_user = Register.objects.filter(name=name).first()
+        if not reg_user:
+            return Response({
+                "employee_id": emp_str,
+                "name": emp_str,
+                "role": "",
+                "department": "",
+                "department_name": "",
+                "assigned_departments": "",
+                "assigned_department_names": "",
+            }, status=200)
 
-        assigned_depts = getattr(reg_user, 'assigned_departments', '') or (reg_user.department if reg_user else dept) or ''
+        dept = reg_user.department or ''
+        assigned_depts = getattr(reg_user, 'assigned_departments', '') or dept
         assigned_names = resolve_department_names(assigned_depts)
-        home_names = resolve_department_names(reg_user.department if reg_user else dept)
-
-        final_role = reg_user.role if reg_user and reg_user.role else role
-        is_dept_supervisor = any(k in str(final_role).upper() for k in ['HOD', 'AVP', 'INC', 'INCHARGE'])
+        home_names = resolve_department_names(dept)
+        final_role = str(reg_user.role or '').strip()
+        is_dept_supervisor = final_role.upper() in {'HR-R-HOD', 'HOD', 'HR-R-AVP', 'AVP', 'HR-R-INC', 'INCHARGE', 'INC'}
 
         return Response({
             "employee_id": emp_str,
-            "name": (reg_user.name if reg_user and reg_user.name else name),
+            "name": reg_user.name or emp_str,
             "role": final_role,
-            "department": assigned_depts if is_dept_supervisor else (reg_user.department if reg_user else dept),
+            "department": assigned_depts if is_dept_supervisor else dept,
             "department_name": assigned_names if is_dept_supervisor else home_names,
             "assigned_departments": assigned_depts,
             "assigned_department_names": assigned_names,

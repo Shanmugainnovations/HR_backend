@@ -114,37 +114,18 @@ def apply_leave(request):
         if not dept_name or dept_name == "Unassigned":
             dept_name = raw_dept or "General"
 
-        # Resolve the APPLICANT's role (do NOT let an Admin/HOD applying on behalf of an employee override the applicant's role)
-        from employees.views.common.utils import get_request_user_approval_context, resolve_department_filter, get_mongo_client
+        # Resolve the APPLICANT's role directly from Global.backend_diagnostics_profile (single source of truth)
+        from employees.views.common.utils import (
+            get_request_user_approval_context,
+            get_profile_hr_role_and_depts,
+            get_department_hr_approvers,
+        )
         ctx = get_request_user_approval_context(request)
         caller_id = str(ctx.get('employee_id') or '').strip()
         is_self_request = (not caller_id) or (caller_id == str(emp_id).strip())
 
-        applicant_role = str(reg.role if reg and reg.role else '').strip().upper()
-        # Also check Global profile for authoritative HR role codes (in case Register is still 'Employee')
-        try:
-            _g_client = get_mongo_client()
-            if _g_client:
-                _g_db = _g_client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
-                _prof = _g_db['backend_diagnostics_profile'].find_one(
-                    {'employeeId': str(emp_id).strip()},
-                    {'primaryRole': 1, 'additionalRoles': 1, '_id': 0}
-                )
-                if _prof:
-                    _p_roles = [str(_prof.get('primaryRole') or '').strip().upper()]
-                    _add_r = _prof.get('additionalRoles')
-                    if isinstance(_add_r, list):
-                        _p_roles.extend([str(r).strip().upper() for r in _add_r if r])
-                    elif _add_r:
-                        _p_roles.append(str(_add_r).strip().upper())
-                    if 'HR-R-AVP' in _p_roles:
-                        applicant_role = 'HR-R-AVP'
-                    elif 'HR-R-HOD' in _p_roles:
-                        applicant_role = 'HR-R-HOD'
-                    elif 'HR-R-INC' in _p_roles and applicant_role not in {'HR-R-HOD', 'HOD', 'HR-R-AVP', 'AVP'}:
-                        applicant_role = 'HR-R-INC'
-        except Exception:
-            pass
+        prof_info = get_profile_hr_role_and_depts(emp_id)
+        applicant_role = (prof_info.get('role') if prof_info else '') or ''
 
         if is_self_request and applicant_role not in {'HR-R-AVP', 'HR-R-HOD', 'HR-R-INC'}:
             requester_role = str(
@@ -157,34 +138,11 @@ def apply_leave(request):
         else:
             requester_role = applicant_role
 
-        # 3-Tier Hierarchical Approval routing (Incharge -> HOD -> AVP):
-        # If no HOD exists in the department, route directly to AVP!
-        has_incharge = False
-        has_hod = False
+        # 3-Tier Hierarchical Approval routing (Incharge -> HOD -> AVP) using Global.backend_diagnostics_profile
         dept_key = raw_dept_id or raw_dept
-        if dept_key:
-            dept_ctx = resolve_department_filter(dept_key)
-            target_terms = dept_ctx.get('target_terms', set()) or {dept_key}
-            from django.db.models import Q
-            q_dept = Q()
-            for t in target_terms:
-                if t:
-                    q_dept |= Q(department__icontains=t) | Q(assigned_departments__icontains=t)
-            matching_emp_ids = dept_ctx.get('matching_employee_ids', set())
-            if matching_emp_ids:
-                q_dept |= Q(employee_id__in=matching_emp_ids)
-
-            inc_users = list(Register.objects.filter(
-                Q(role__in=['HR-R-INC', 'Incharge', 'INCHARGE']),
-                q_dept
-            ))
-            has_incharge = len(inc_users) > 0
-
-            hod_users = list(Register.objects.filter(
-                Q(role__in=['HR-R-HOD', 'HOD']),
-                q_dept
-            ))
-            has_hod = len(hod_users) > 0
+        approvers_info = get_department_hr_approvers(dept_key) if dept_key else {'has_incharge': False, 'has_hod': False}
+        has_incharge = approvers_info['has_incharge']
+        has_hod = approvers_info['has_hod']
 
         is_applicant_hod = requester_role in {'HR-R-HOD', 'HOD'} or (is_self_request and ctx.get('is_hod'))
         is_applicant_inc = requester_role in {'HR-R-INC', 'INCHARGE', 'INC'} or (is_self_request and ctx.get('is_incharge'))
@@ -603,21 +561,9 @@ def update_leave_status(request, leave_id):
             leave.incharge_remarks = remarks
             leave.incharge_date = now_dt
             if status_val == 'Approved':
+                from employees.views.common.utils import get_department_hr_approvers
                 req_dept = getattr(leave, 'department_id', '') or getattr(leave, 'department', '')
-                has_hod = False
-                if req_dept:
-                    dept_ctx = resolve_department_filter(req_dept)
-                    target_terms = dept_ctx.get('target_terms', set()) or {req_dept}
-                    from django.db.models import Q
-                    q_dept = Q()
-                    for t in target_terms:
-                        if t:
-                            q_dept |= Q(department__icontains=t) | Q(assigned_departments__icontains=t)
-                    hod_users = list(Register.objects.filter(
-                        Q(role__in=['HR-R-HOD', 'HOD']),
-                        q_dept
-                    ))
-                    has_hod = len(hod_users) > 0
+                has_hod = get_department_hr_approvers(req_dept)['has_hod'] if req_dept else False
 
                 if has_hod:
                     leave.status = 'Pending HOD'

@@ -614,23 +614,32 @@ def upload_file(request):
         db = client[db_name]
         fs = gridfs.GridFS(db)
 
+        now_dt = datetime.utcnow()
         file_id = fs.put(
             uploaded_file.read(),
             filename=uploaded_file.name,
             content_type=uploaded_file.content_type,
-            upload_date=datetime.utcnow()
+            upload_date=now_dt
         )
 
-        gridfs_file = GridFSFile.objects.create(
-            file_id=str(file_id),
-            filename=uploaded_file.name,
-            content_type=uploaded_file.content_type,
-            file_size=uploaded_file.size,
-            uploaded_by=request.data.get('uploaded_by', 'system'),
-            file_type=request.data.get('fileType', 'document')
-        )
-        serializer = GridFSFileSerializer(gridfs_file)
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
+        doc = {
+            'file_id': str(file_id),
+            'filename': uploaded_file.name,
+            'content_type': uploaded_file.content_type or 'application/octet-stream',
+            'file_type': request.data.get('fileType', 'document'),
+            'upload_date': now_dt,
+            'uploaded_by': request.data.get('uploaded_by', 'system'),
+        }
+        ins = db['gridfs_files'].insert_one(doc)
+        return Response({
+            'id': str(ins.inserted_id),
+            'file_id': doc['file_id'],
+            'filename': doc['filename'],
+            'content_type': doc['content_type'],
+            'file_type': doc['file_type'],
+            'upload_date': now_dt.isoformat(),
+            'uploaded_by': doc['uploaded_by'],
+        }, status=status.HTTP_201_CREATED)
 
     except Exception as e:
         return Response({'error': f'GridFS upload failed: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
