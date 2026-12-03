@@ -130,29 +130,34 @@ def submit_permission_request(request):
         from employees.views.common.utils import resolve_department_filter, get_request_user_approval_context
 
         ctx = get_request_user_approval_context(request)
+        caller_id = str(ctx.get('employee_id') or '').strip()
+        is_self_request = (not caller_id) or (caller_id == str(employee_id).strip())
+
         dept_name = resolve_department_names(raw_dept) if raw_dept else ""
-        requester_role = str(ctx.get('role_str') or '').strip().upper()
+        requester_role = ""
         reg = Register.objects.filter(employee_id=str(employee_id).strip()).first()
         if reg:
             if not dept_name or dept_name == "Unassigned":
                 if reg.department:
                     dept_name = resolve_department_names(reg.department)
-            if not requester_role and reg.role:
+            if reg.role:
                 requester_role = str(reg.role).strip().upper()
 
-        if not requester_role:
-            p_roles = [str(profile.get('primaryRole') or '').strip().upper()]
-            add_r = profile.get('additionalRoles')
-            if isinstance(add_r, list):
-                p_roles.extend([str(r).strip().upper() for r in add_r if r])
-            elif add_r:
-                p_roles.append(str(add_r).strip().upper())
-            if 'HR-R-AVP' in p_roles:
-                requester_role = 'HR-R-AVP'
-            elif 'HR-R-HOD' in p_roles:
-                requester_role = 'HR-R-HOD'
-            elif 'HR-R-INC' in p_roles:
-                requester_role = 'HR-R-INC'
+        p_roles = [str(profile.get('primaryRole') or '').strip().upper()]
+        add_r = profile.get('additionalRoles')
+        if isinstance(add_r, list):
+            p_roles.extend([str(r).strip().upper() for r in add_r if r])
+        elif add_r:
+            p_roles.append(str(add_r).strip().upper())
+        if 'HR-R-AVP' in p_roles:
+            requester_role = 'HR-R-AVP'
+        elif 'HR-R-HOD' in p_roles:
+            requester_role = 'HR-R-HOD'
+        elif 'HR-R-INC' in p_roles and requester_role not in {'HR-R-HOD', 'HOD', 'HR-R-AVP', 'AVP'}:
+            requester_role = 'HR-R-INC'
+
+        if is_self_request and requester_role not in {'HR-R-AVP', 'HR-R-HOD', 'HR-R-INC'}:
+            requester_role = str(ctx.get('role_str') or requester_role).strip().upper()
 
         if not dept_name or dept_name == "Unassigned":
             dept_name = raw_dept if (raw_dept and not str(raw_dept).upper().startswith("DEPT")) else "General"
@@ -438,7 +443,7 @@ def get_pending_permission_requests(request):
                 elif is_hod and not is_avp:
                     query["status"] = {"$in": ["Pending HOD", "Pending"]}
                 elif is_avp:
-                    query["status"] = {"$in": ["Pending AVP", "Pending HOD", "Pending"]}
+                    query["status"] = {"$in": ["Pending AVP", "Pending"]}
                 else:
                     query["status"] = {"$in": ["Pending", "Pending Incharge", "Pending HOD", "Pending AVP"]}
             else:
@@ -453,7 +458,7 @@ def get_pending_permission_requests(request):
             elif is_hod and not is_avp:
                 query["status"] = {"$in": ["Pending HOD", "Pending"]}
             elif is_avp:
-                query["status"] = {"$in": ["Pending AVP", "Pending HOD", "Pending"]}
+                query["status"] = {"$in": ["Pending AVP", "Pending"]}
             else:
                 query["status"] = {"$in": ["Pending", "Pending Incharge", "Pending HOD", "Pending AVP"]}
 
@@ -592,10 +597,10 @@ def review_permission_request(request):
             return Response({"error": "Permission request not found."}, status=status.HTTP_404_NOT_FOUND)
 
         ctx = get_request_user_approval_context(request)
-        is_incharge = ctx['is_incharge'] or ('INCHARGE' in reviewer_role) or ('HR-R-INC' in reviewer_role) or reviewer_role.endswith('-INC')
-        is_hod = (ctx['is_hod'] or ('HOD' in reviewer_role) or ('HR-R-HOD' in reviewer_role)) and not ctx['is_avp']
-        is_avp = ctx['is_avp'] or ('AVP' in reviewer_role) or ('HR-R-AVP' in reviewer_role)
-        is_admin = ctx['is_admin'] or ('ADMIN' in reviewer_role) or (reviewer_role in ['HR', 'HR-ADMIN'])
+        is_incharge = ctx['is_incharge'] or (reviewer_role in {'HR-R-INC', 'INCHARGE', 'INC'})
+        is_hod = (ctx['is_hod'] or (reviewer_role in {'HR-R-HOD', 'HOD'})) and not ctx['is_avp']
+        is_avp = ctx['is_avp'] or (reviewer_role in {'HR-R-AVP', 'AVP'})
+        is_admin = ctx['is_admin'] or (reviewer_role in {'SD-R-HR', 'HR-ADMIN', 'ADMIN'})
 
         if not reviewer_name:
             reg_user = ctx.get('user')

@@ -7,6 +7,7 @@ from rest_framework import status
 from employees.models import LeaveRequest, Employee, Shift, EmployeeShiftSchedule, LeaveType, Register
 from employees.serializers import LeaveTypeSerializer
 from employees.views.authentication.auth import resolve_department_names
+from employees.views.common.utils import resolve_department_filter
 from django.utils import timezone
 from datetime import datetime, timedelta
 
@@ -113,16 +114,48 @@ def apply_leave(request):
         if not dept_name or dept_name == "Unassigned":
             dept_name = raw_dept or "General"
 
-        # Resolve requester role robustly from request headers, token, register, or payload
-        from employees.views.common.utils import get_request_user_approval_context, resolve_department_filter
+        # Resolve the APPLICANT's role (do NOT let an Admin/HOD applying on behalf of an employee override the applicant's role)
+        from employees.views.common.utils import get_request_user_approval_context, resolve_department_filter, get_mongo_client
         ctx = get_request_user_approval_context(request)
-        requester_role = str(
-            request.data.get('role') or
-            request.headers.get('User-Role') or
-            request.headers.get('X-User-Role') or
-            ctx.get('role_str') or
-            (reg.role if reg else '')
-        ).strip().upper()
+        caller_id = str(ctx.get('employee_id') or '').strip()
+        is_self_request = (not caller_id) or (caller_id == str(emp_id).strip())
+
+        applicant_role = str(reg.role if reg and reg.role else '').strip().upper()
+        # Also check Global profile for authoritative HR role codes (in case Register is still 'Employee')
+        try:
+            _g_client = get_mongo_client()
+            if _g_client:
+                _g_db = _g_client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                _prof = _g_db['backend_diagnostics_profile'].find_one(
+                    {'employeeId': str(emp_id).strip()},
+                    {'primaryRole': 1, 'additionalRoles': 1, '_id': 0}
+                )
+                if _prof:
+                    _p_roles = [str(_prof.get('primaryRole') or '').strip().upper()]
+                    _add_r = _prof.get('additionalRoles')
+                    if isinstance(_add_r, list):
+                        _p_roles.extend([str(r).strip().upper() for r in _add_r if r])
+                    elif _add_r:
+                        _p_roles.append(str(_add_r).strip().upper())
+                    if 'HR-R-AVP' in _p_roles:
+                        applicant_role = 'HR-R-AVP'
+                    elif 'HR-R-HOD' in _p_roles:
+                        applicant_role = 'HR-R-HOD'
+                    elif 'HR-R-INC' in _p_roles and applicant_role not in {'HR-R-HOD', 'HOD', 'HR-R-AVP', 'AVP'}:
+                        applicant_role = 'HR-R-INC'
+        except Exception:
+            pass
+
+        if is_self_request and applicant_role not in {'HR-R-AVP', 'HR-R-HOD', 'HR-R-INC'}:
+            requester_role = str(
+                ctx.get('role_str') or
+                request.data.get('role') or
+                request.headers.get('User-Role') or
+                request.headers.get('X-User-Role') or
+                applicant_role
+            ).strip().upper()
+        else:
+            requester_role = applicant_role
 
         # 3-Tier Hierarchical Approval routing (Incharge -> HOD -> AVP):
         # If no HOD exists in the department, route directly to AVP!
@@ -142,21 +175,24 @@ def apply_leave(request):
                 q_dept |= Q(employee_id__in=matching_emp_ids)
 
             inc_users = list(Register.objects.filter(
-                Q(role__in=['HR-R-INC', 'Incharge', 'INCHARGE']) | Q(role__icontains='INCHARGE') | Q(role__icontains='HR-R-INC') | Q(role__endswith='-INC'),
+                Q(role__in=['HR-R-INC', 'Incharge', 'INCHARGE']),
                 q_dept
             ))
-            has_incharge = any('AVP' not in (u.role or '').upper() and 'HOD' not in (u.role or '').upper() for u in inc_users)
+            has_incharge = len(inc_users) > 0
 
             hod_users = list(Register.objects.filter(
-                Q(role__in=['HR-R-HOD', 'HOD']) | Q(role__icontains='HOD'),
+                Q(role__in=['HR-R-HOD', 'HOD']),
                 q_dept
             ))
-            has_hod = any('AVP' not in (u.role or '').upper() for u in hod_users)
+            has_hod = len(hod_users) > 0
 
-        if ctx.get('is_hod') or requester_role in {'HR-R-HOD', 'HOD'}:
+        is_applicant_hod = requester_role in {'HR-R-HOD', 'HOD'} or (is_self_request and ctx.get('is_hod'))
+        is_applicant_inc = requester_role in {'HR-R-INC', 'INCHARGE', 'INC'} or (is_self_request and ctx.get('is_incharge'))
+
+        if is_applicant_hod:
             # 1. HOD applies -> Routes directly to Top Management (AVP)!
             initial_status = 'Pending AVP'
-        elif ctx.get('is_incharge') or requester_role in {'HR-R-INC', 'INCHARGE', 'INC'}:
+        elif is_applicant_inc:
             # 2. Incharge applies -> Routes directly to HOD (or AVP if no HOD)!
             initial_status = 'Pending HOD' if has_hod else 'Pending AVP'
         else:
@@ -275,11 +311,11 @@ def pending_leaves(request):
         assigned_depts = ctx['assigned_departments']
 
         if is_avp:
-            # 1. AVP Level: View HOD leaves and leaves from departments without HOD
+            # 1. AVP Level: View HOD leaves and leaves from departments without HOD (Pending AVP / Pending)
             if status_filter and status_filter != 'All':
                 leaves = [l for l in leaves if (l.status or '').lower() == status_filter.lower()]
             else:
-                leaves = [l for l in leaves if (l.status or '').lower() in ['pending avp', 'pending hod', 'pending']]
+                leaves = [l for l in leaves if (l.status or '').lower() in ['pending avp', 'pending']]
             target_depts = [department] if department and department != 'All' else (assigned_depts or [])
             if target_depts:
                 dept_ctx = resolve_department_filter(",".join(target_depts))
@@ -551,10 +587,10 @@ def update_leave_status(request, leave_id):
         now_dt = timezone.now()
 
         ctx = get_request_user_approval_context(request)
-        is_incharge = ctx['is_incharge'] or ('INCHARGE' in reviewer_role) or ('HR-R-INC' in reviewer_role) or reviewer_role.endswith('-INC')
-        is_hod = (ctx['is_hod'] or ('HOD' in reviewer_role) or ('HR-R-HOD' in reviewer_role)) and not ctx['is_avp']
-        is_avp = ctx['is_avp'] or ('AVP' in reviewer_role) or ('HR-R-AVP' in reviewer_role)
-        is_admin = ctx['is_admin'] or ('ADMIN' in reviewer_role) or (reviewer_role in ['HR', 'HR-ADMIN'])
+        is_incharge = ctx['is_incharge'] or (reviewer_role in {'HR-R-INC', 'INCHARGE', 'INC'})
+        is_hod = (ctx['is_hod'] or (reviewer_role in {'HR-R-HOD', 'HOD'})) and not ctx['is_avp']
+        is_avp = ctx['is_avp'] or (reviewer_role in {'HR-R-AVP', 'AVP'})
+        is_admin = ctx['is_admin'] or (reviewer_role in {'SD-R-HR', 'HR-ADMIN', 'ADMIN'})
 
         final_approved = False
         action_msg = ""
@@ -578,10 +614,10 @@ def update_leave_status(request, leave_id):
                         if t:
                             q_dept |= Q(department__icontains=t) | Q(assigned_departments__icontains=t)
                     hod_users = list(Register.objects.filter(
-                        Q(role__in=['HR-R-HOD', 'HOD']) | Q(role__icontains='HOD'),
+                        Q(role__in=['HR-R-HOD', 'HOD']),
                         q_dept
                     ))
-                    has_hod = any('AVP' not in (u.role or '').upper() for u in hod_users)
+                    has_hod = len(hod_users) > 0
 
                 if has_hod:
                     leave.status = 'Pending HOD'

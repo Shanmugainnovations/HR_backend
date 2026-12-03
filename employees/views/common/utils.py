@@ -470,8 +470,8 @@ def get_request_user_approval_context(request):
         if auth_header:
             from employees.token_utils import decode_employee_token
             payload = decode_employee_token(auth_header)
-            if payload and payload.get('employee_id'):
-                auth_user_id = payload['employee_id']
+            if payload:
+                auth_user_id = payload.get('employee_id') or payload.get('aud') or payload.get('sub')
 
     role_header = (
         request.headers.get('User-Role') or
@@ -500,12 +500,22 @@ def get_request_user_approval_context(request):
             if isinstance(raw_actions, list):
                 token_actions = [str(a).strip().upper() for a in raw_actions if a]
 
+    matching_users = []
     if auth_user_id:
-        user = Register.objects.filter(
+        matching_users = list(Register.objects.filter(
             Q(employee_id=str(auth_user_id).strip()) | Q(name=str(auth_user_id).strip())
-        ).first()
+        ).order_by('-id'))
+        user = matching_users[0] if matching_users else None
         if user and user.role:
             role_str = str(user.role).strip().upper()
+            # If duplicate rows exist and latest row is Employee while another active approver row exists, prefer approver role
+            if role_str not in (HR_AVP_ROLES | HR_HOD_ROLES | HR_INC_ROLES | HR_ADMIN_ROLES):
+                for u_alt in matching_users[1:]:
+                    alt_role = str(u_alt.role or '').strip().upper()
+                    if alt_role in (HR_AVP_ROLES | HR_HOD_ROLES | HR_INC_ROLES | HR_ADMIN_ROLES):
+                        user = u_alt
+                        role_str = alt_role
+                        break
 
     # If token carries explicit Global allowed-actions, strictly honor HR action codes
     if token_actions:
@@ -526,9 +536,18 @@ def get_request_user_approval_context(request):
         is_admin = role_str in HR_ADMIN_ROLES and not (is_avp or is_hod or is_incharge)
 
     assigned_names = []
-    if user:
-        assigned = getattr(user, 'assigned_departments', '') or user.department or ''
-        if assigned and str(assigned).strip() not in ['Unassigned', '', 'None']:
+    if matching_users:
+        raw_assigned_parts = []
+        for u_item in matching_users:
+            val = getattr(u_item, 'assigned_departments', '') or ''
+            if val and str(val).strip() not in ['Unassigned', '', 'None']:
+                raw_assigned_parts.append(str(val).strip())
+        if not raw_assigned_parts and user:
+            fallback_dept = getattr(user, 'department', '') or ''
+            if fallback_dept and str(fallback_dept).strip() not in ['Unassigned', '', 'None']:
+                raw_assigned_parts.append(str(fallback_dept).strip())
+        assigned = ",".join(raw_assigned_parts)
+        if assigned:
             resolved = resolve_department_filter(assigned)
             dept_map, _, _ = get_cached_reference_maps()
             names = set()
