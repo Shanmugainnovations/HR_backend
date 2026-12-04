@@ -122,9 +122,9 @@ def apply_leave(request):
         )
         ctx = get_request_user_approval_context(request)
         caller_id = str(ctx.get('employee_id') or '').strip()
-        is_self_request = (not caller_id) or (caller_id == str(emp_id).strip())
+        is_self_request = (not caller_id) or (caller_id == str(employee_id).strip())
 
-        prof_info = get_profile_hr_role_and_depts(emp_id)
+        prof_info = get_profile_hr_role_and_depts(employee_id)
         applicant_role = (prof_info.get('role') if prof_info else '') or ''
 
         if is_self_request and applicant_role not in {'HR-R-AVP', 'HR-R-HOD', 'HR-R-INC'}:
