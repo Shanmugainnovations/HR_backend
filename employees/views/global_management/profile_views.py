@@ -633,6 +633,7 @@ def upload_file(request):
         ins = db['gridfs_files'].insert_one(doc)
         return Response({
             'id': str(ins.inserted_id),
+            'fileId': doc['file_id'],
             'file_id': doc['file_id'],
             'filename': doc['filename'],
             'content_type': doc['content_type'],

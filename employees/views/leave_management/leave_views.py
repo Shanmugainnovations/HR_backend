@@ -84,29 +84,32 @@ def apply_leave(request):
             return Response({"error": "Employee ID is required"}, status=400)
             
         reg = Register.objects.filter(employee_id=str(employee_id).strip()).first()
-        emp_name = request.data.get('employee_name') or (reg.name if reg else None)
-        raw_dept = request.data.get('department') or (reg.department if reg else None)
-        raw_dept_id = request.data.get('department_id') or (reg.department if reg else None)
+        emp_name = None
+        raw_dept = None
+        raw_dept_id = None
 
-        # Fallback to MongoDB profile if reg is missing, department is missing, or emp_name is missing
-        if not reg or not raw_dept or not emp_name:
-            try:
-                from employees.views.common.utils import get_mongo_client
-                client = get_mongo_client()
-                if client:
-                    global_db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
-                    prof = global_db['backend_diagnostics_profile'].find_one(
-                        {'$or': [{'employeeId': str(employee_id).strip()}, {'employee_id': str(employee_id).strip()}]}
-                    )
-                    if prof:
-                        if not emp_name:
-                            emp_name = prof.get('employeeName') or prof.get('name') or f"{prof.get('firstName', '')} {prof.get('lastName', '')}".strip()
-                        if not raw_dept:
-                            raw_dept = prof.get('department')
-                        if not raw_dept_id:
-                            raw_dept_id = prof.get('department')
-            except Exception:
-                pass
+        # Prefer Global.backend_diagnostics_profile as single source of truth for name & department
+        try:
+            from employees.views.common.utils import get_mongo_client
+            client = get_mongo_client()
+            if client:
+                global_db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                prof = global_db['backend_diagnostics_profile'].find_one(
+                    {'$or': [{'employeeId': str(employee_id).strip()}, {'employee_id': str(employee_id).strip()}]}
+                )
+                if prof:
+                    emp_name = prof.get('employeeName') or prof.get('name') or f"{prof.get('firstName', '')} {prof.get('lastName', '')}".strip()
+                    raw_dept = prof.get('department')
+                    raw_dept_id = prof.get('department')
+        except Exception:
+            pass
+
+        if not emp_name:
+            emp_name = request.data.get('employee_name') or (reg.name if reg else None)
+        if not raw_dept:
+            raw_dept = request.data.get('department') or (reg.department if reg else None)
+        if not raw_dept_id:
+            raw_dept_id = request.data.get('department_id') or (reg.department if reg else None)
 
         dept_name = resolve_department_names(raw_dept) if raw_dept else ""
         if not dept_name or dept_name == "Unassigned":
@@ -278,7 +281,13 @@ def pending_leaves(request):
             if target_depts:
                 dept_ctx = resolve_department_filter(",".join(target_depts))
                 is_dept_match = dept_ctx['is_match']
-                leaves = [l for l in leaves if is_dept_match(l.department) or is_dept_match(l.department_id)]
+                matching_emp_ids = dept_ctx['matching_employee_ids'] or set()
+                leaves = [
+                    l for l in leaves
+                    if (matching_emp_ids and str(l.employee_id).strip() in matching_emp_ids)
+                    or is_dept_match(l.department)
+                    or is_dept_match(l.department_id)
+                ]
 
         elif is_hod:
             # 2. HOD Level: View department leaves waiting for HOD approval
@@ -701,8 +710,12 @@ def update_leave_status(request, leave_id):
                     current_val = float(lb.get(type_key, lb.get(type_key.lower(), 0.0)))
                     new_val = max(0.0, current_val - leave_days)
                     lb[type_key] = new_val
-                    tot_avail = sum(float(v) for k, v in lb.items() if k != 'total_available')
-                    lb['total_available'] = round(tot_avail, 2)
+                    if type_key == 'NH':
+                        lb['PH'] = new_val
+                    el_v = float(lb.get('EL', 0.0))
+                    nh_v = float(lb.get('NH', lb.get('PH', 0.0)))
+                    sl_v = float(lb.get('SL', 0.0))
+                    lb['total_available'] = round(el_v + nh_v + sl_v, 2)
                     bal_coll.update_one({'_id': bal_doc['_id']}, {'$set': {'leave_balances': lb, 'updated_at': datetime.now()}})
         except Exception as bal_err:
             print("Error updating leave balance in Mongo:", bal_err)
@@ -881,16 +894,26 @@ def get_leave_balances(request):
         taken_summary = {}
         if rec_emp_ids:
             try:
+                from datetime import date as _date
+                # Excel baseline is accurate up to 2026-11-25; only count Approved leaves from 2026-11-26 onwards
+                cycle_cutoff_date = _date(2026, 11, 26)
                 approved_reqs = LeaveRequest.objects.filter(employee_id__in=rec_emp_ids, status='Approved')
                 for req in approved_reqs:
+                    s_date = req.start_date.date() if hasattr(req.start_date, 'date') else req.start_date
+                    e_date = req.end_date.date() if hasattr(req.end_date, 'date') else req.end_date
+                    if e_date and e_date < cycle_cutoff_date:
+                        continue
+                    eff_start = max(s_date, cycle_cutoff_date) if s_date else cycle_cutoff_date
+                    days = (e_date - eff_start).days + 1 if (eff_start and e_date) else 1
                     eid = str(req.employee_id).strip()
-                    days = (req.end_date - req.start_date).days + 1 if req.start_date and req.end_date else 1
                     ltype = str(req.leave_type or '').upper().strip()
-                    
+                    if 'COL' in ltype or 'COMP' in ltype:
+                        continue
+
                     tkey = 'EL'
                     if 'NH' in ltype or 'HOLIDAY' in ltype or 'PH' in ltype:
                         tkey = 'PH'
-                    elif 'SL' in ltype or 'SICK' in ltype or 'CL' in ltype or 'CASUAL' in ltype or 'C' in ltype:
+                    elif 'SL' in ltype or 'SICK' in ltype or 'CL' in ltype or 'CASUAL' in ltype:
                         tkey = 'SL'
 
                     if eid not in taken_summary:

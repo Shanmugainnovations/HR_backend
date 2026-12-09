@@ -142,6 +142,7 @@ urlpatterns = [
     path('get_employees_with_labels/', views.get_employees_with_labels, name='get-employees-with-labels'),
     path('upload-gridfs/', views.upload_file, name='upload-gridfs'),
     path('gridfs/<str:file_id>/', views.serve_file, name='serve-gridfs-file'),
+    path('download-gridfs/<str:file_id>/', views.serve_file, name='download-gridfs-file'),
     path('approver-hierarchy/', views.get_approver_hierarchy, name='approver-hierarchy'),
     path('approver-hierarchy/staff/', views.get_approver_hierarchy_staff, name='approver-hierarchy-staff'),
 
