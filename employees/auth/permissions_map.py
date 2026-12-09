@@ -230,6 +230,7 @@ PAGE_MAPPING = {
     '/_b_a_c_k_e_n_d/HRA/data-entitlements/': 'GL-P-EP',
     '/_b_a_c_k_e_n_d/HRA/serve-file/.*': 'GL-P-EP',
     '/_b_a_c_k_e_n_d/HRA/gridfs/.*': 'GL-P-EP',
+    '/_b_a_c_k_e_n_d/HRA/download-gridfs/.*': 'GL-P-EP',
 
     # User Account Status & Email
     '/_b_a_c_k_e_n_d/HRA/UpdateUserStatus-user/.*': 'GL-P-P',
