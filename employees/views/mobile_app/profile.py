@@ -177,18 +177,26 @@ def get_full_employee_profile(request):
         dob_formatted = ""
         if dob_raw:
             try:
-                if isinstance(dob_raw, str):
-                    dob_formatted = dob_raw.split(' ')[0]
+                if hasattr(dob_raw, 'strftime'):
+                    dob_formatted = dob_raw.strftime('%Y-%m-%d')
+                else:
+                    dob_formatted = str(dob_raw).split('T')[0].split(' ')[0]
             except Exception:
                 dob_formatted = str(dob_raw)
 
-        # Format Date of Joining / Registration
-        doj_raw = profile_data.get('created_date') or profile_data.get('dateOfJoining')
+        # Format Date of Joining (prioritize actual dateOfJoining over created_date)
+        doj_raw = (
+            profile_data.get('dateOfJoining')
+            or profile_data.get('date_of_joining')
+            or profile_data.get('created_date')
+        )
         doj_formatted = ""
         if doj_raw:
             try:
-                if isinstance(doj_raw, str):
-                    doj_formatted = doj_raw.split(' ')[0]
+                if hasattr(doj_raw, 'strftime'):
+                    doj_formatted = doj_raw.strftime('%Y-%m-%d')
+                else:
+                    doj_formatted = str(doj_raw).split('T')[0].split(' ')[0]
             except Exception:
                 doj_formatted = str(doj_raw)
 
