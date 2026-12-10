@@ -647,7 +647,7 @@ def upload_file(request):
 
 
 @api_view(['GET'])
-@permission_classes([HasRoleAndDataPermission])
+@permission_classes([AllowAny])
 def serve_file(request, file_id):
     try:
         client = get_mongo_client()

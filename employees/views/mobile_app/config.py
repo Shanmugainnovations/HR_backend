@@ -43,7 +43,15 @@ DEFAULT_MOBILE_CONFIG = {
     'maintenance_notice_text': 'Scheduled system maintenance is currently in progress. Some services may be unavailable.',
     'broadcast_banner_enabled': False,
     'broadcast_banner_text': 'Welcome to Shanmuga Hospital Mobile Portal',
-    'minimum_supported_version': '1.0.0'
+    'minimum_supported_version': '1.0.0',
+
+    # 📲 App Store & Play Store Update Controls
+    'latest_ios_version': '1.0.5',
+    'ios_store_url': 'https://apps.apple.com/app/shanmuga-hr/id6810219478',
+    'latest_android_version': '1.0.5',
+    'android_store_url': 'https://play.google.com/store/apps/details?id=com.shinova.shanmugahr&pcampaignid=web_share',
+    'force_store_update': False,
+    'update_release_notes': '',
 }
 
 _mongo_client = None
@@ -296,6 +304,48 @@ def manage_mobile_settings(request):
                         "type": "string",
                         "value": cfg.get("minimum_supported_version", "1.0.0"),
                         "help": "Older app builds will be prompted to update to this version."
+                    },
+                    {
+                        "key": "latest_ios_version",
+                        "label": "Latest App Store (iOS) Version",
+                        "type": "string",
+                        "value": cfg.get("latest_ios_version", "1.0.5"),
+                        "help": "Latest version published on the Apple App Store (e.g. 1.0.6)."
+                    },
+                    {
+                        "key": "ios_store_url",
+                        "label": "Apple App Store URL",
+                        "type": "string",
+                        "value": cfg.get("ios_store_url", ""),
+                        "help": "Direct App Store link (leave blank to auto-detect via bundle ID com.shinova.shanmugahr)."
+                    },
+                    {
+                        "key": "latest_android_version",
+                        "label": "Latest Play Store (Android) Version",
+                        "type": "string",
+                        "value": cfg.get("latest_android_version", ""),
+                        "help": "Set once published on Google Play Store (e.g. 1.0.6). Leave blank while Play Store is pending."
+                    },
+                    {
+                        "key": "android_store_url",
+                        "label": "Google Play Store URL",
+                        "type": "string",
+                        "value": cfg.get("android_store_url", ""),
+                        "help": "Play Store URL (e.g. https://play.google.com/store/apps/details?id=com.shinova.shanmugahr)."
+                    },
+                    {
+                        "key": "force_store_update",
+                        "label": "Force Store Update Prompt",
+                        "type": "boolean",
+                        "value": cfg.get("force_store_update", False),
+                        "help": "Highlights store update as mandatory when a newer version is available."
+                    },
+                    {
+                        "key": "update_release_notes",
+                        "label": "Update Release Notes",
+                        "type": "string",
+                        "value": cfg.get("update_release_notes", ""),
+                        "help": "Short summary of what's new in the latest store release, shown in Profile."
                     }
                 ]
             }

@@ -75,6 +75,105 @@ def leave_type_detail(request, pk):
         leave_type.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
+def _resolve_next_leave_status(employee_id, dept_key, ctx=None, request=None):
+    """
+    Determines the hierarchical approval status (Pending AVP / Pending HOD / Pending Incharge)
+    for an applicant using Global.backend_diagnostics_profile as single source of truth.
+    """
+    from employees.views.common.utils import (
+        get_request_user_approval_context,
+        get_profile_hr_role_and_depts,
+        get_department_hr_approvers,
+    )
+    if ctx is None and request is not None:
+        ctx = get_request_user_approval_context(request)
+    ctx = ctx or {}
+    caller_id = str(ctx.get('employee_id') or '').strip()
+    is_self_request = (not caller_id) or (caller_id == str(employee_id).strip())
+
+    prof_info = get_profile_hr_role_and_depts(employee_id)
+    applicant_role = ((prof_info.get('role') if prof_info else '') or '').strip().upper()
+    if not applicant_role:
+        try:
+            reg = Register.objects.filter(employee_id=str(employee_id).strip()).first()
+            if reg and getattr(reg, 'role', None):
+                applicant_role = str(reg.role).strip().upper()
+        except Exception:
+            pass
+
+    if is_self_request and applicant_role not in {'HR-R-AVP', 'HR-R-HOD', 'HR-R-INC'}:
+        requester_role = str(
+            ctx.get('role_str') or
+            (request.data.get('role') if request else '') or
+            (request.headers.get('User-Role') if request else '') or
+            (request.headers.get('X-User-Role') if request else '') or
+            applicant_role
+        ).strip().upper()
+    else:
+        requester_role = applicant_role
+
+    approvers_info = get_department_hr_approvers(dept_key) if dept_key else {'has_incharge': False, 'has_hod': False}
+    has_incharge = approvers_info['has_incharge']
+    has_hod = approvers_info['has_hod']
+
+    is_applicant_avp = requester_role in {'HR-R-AVP', 'AVP'} or (is_self_request and ctx.get('is_avp'))
+    is_applicant_hod = requester_role in {'HR-R-HOD', 'HOD'} or (is_self_request and ctx.get('is_hod'))
+    is_applicant_inc = requester_role in {'HR-R-INC', 'INCHARGE', 'INC'} or (is_self_request and ctx.get('is_incharge'))
+
+    if is_applicant_avp:
+        return 'Pending Admin'
+    if is_applicant_hod:
+        return 'Pending AVP'
+    if is_applicant_inc:
+        return 'Pending HOD' if has_hod else 'Pending AVP'
+    if has_incharge:
+        return 'Pending Incharge'
+    if has_hod:
+        return 'Pending HOD'
+    return 'Pending AVP'
+
+
+def _serialize_leave_item(l, dept_val, prof_map=None):
+    """Uniform serializer for LeaveRequest across my_leaves, pending_leaves, leave_history, handover_requests."""
+    eid = str(l.employee_id).strip()
+    fallback_name = (prof_map or {}).get(eid) or f"Employee #{l.employee_id}"
+    return {
+        "id": l.id,
+        "employee_id": l.employee_id,
+        "employee_name": l.employee_name or fallback_name,
+        "department": dept_val,
+        "department_code": l.department_id or l.department,
+        "start_date": l.start_date,
+        "end_date": l.end_date,
+        "days_requested": (l.end_date - l.start_date).days + 1 if (l.start_date and l.end_date) else 1,
+        "leave_type": l.leave_type,
+        "reason": l.reason,
+        "status": l.status,
+        "applied_on": l.applied_on,
+        "reviewed_by_name": l.reviewed_by_name,
+        "handover_emp_id": getattr(l, 'handover_emp_id', None),
+        "handover_emp_name": getattr(l, 'handover_emp_name', None),
+        "handover_action": getattr(l, 'handover_action', None),
+        "handover_remarks": getattr(l, 'handover_remarks', None),
+        "handover_date": getattr(l, 'handover_date', None),
+        "incharge_id": getattr(l, 'incharge_id', None),
+        "incharge_name": getattr(l, 'incharge_name', None),
+        "incharge_action": getattr(l, 'incharge_action', None),
+        "incharge_remarks": getattr(l, 'incharge_remarks', None),
+        "incharge_date": getattr(l, 'incharge_date', None),
+        "hod_id": getattr(l, 'hod_id', None),
+        "hod_name": getattr(l, 'hod_name', None),
+        "hod_action": getattr(l, 'hod_action', None),
+        "hod_remarks": getattr(l, 'hod_remarks', None),
+        "hod_date": getattr(l, 'hod_date', None),
+        "avp_id": getattr(l, 'avp_id', None),
+        "avp_name": getattr(l, 'avp_name', None),
+        "avp_action": getattr(l, 'avp_action', None),
+        "avp_remarks": getattr(l, 'avp_remarks', None),
+        "avp_date": getattr(l, 'avp_date', None),
+    }
+
+
 @api_view(['POST'])
 @permission_classes([HasRoleAndDataPermission])
 def apply_leave(request):
@@ -117,53 +216,28 @@ def apply_leave(request):
         if not dept_name or dept_name == "Unassigned":
             dept_name = raw_dept or "General"
 
-        # Resolve the APPLICANT's role directly from Global.backend_diagnostics_profile (single source of truth)
-        from employees.views.common.utils import (
-            get_request_user_approval_context,
-            get_profile_hr_role_and_depts,
-            get_department_hr_approvers,
-        )
-        ctx = get_request_user_approval_context(request)
-        caller_id = str(ctx.get('employee_id') or '').strip()
-        is_self_request = (not caller_id) or (caller_id == str(employee_id).strip())
+        # Handover / Substitute Employee (mandatory pre-approval step before management hierarchy)
+        handover_emp_id = str(request.data.get('handover_emp_id') or '').strip()
+        handover_emp_name = str(request.data.get('handover_emp_name') or '').strip()
+        handover_action = None
 
-        prof_info = get_profile_hr_role_and_depts(employee_id)
-        applicant_role = (prof_info.get('role') if prof_info else '') or ''
+        if not handover_emp_id:
+            return Response({"error": "Please select a Handover / Substitute employee before submitting a leave request."}, status=400)
 
-        if is_self_request and applicant_role not in {'HR-R-AVP', 'HR-R-HOD', 'HR-R-INC'}:
-            requester_role = str(
-                ctx.get('role_str') or
-                request.data.get('role') or
-                request.headers.get('User-Role') or
-                request.headers.get('X-User-Role') or
-                applicant_role
-            ).strip().upper()
+        if handover_emp_id:
+            if handover_emp_id == str(employee_id).strip():
+                return Response({"error": "You cannot assign yourself as your handover employee."}, status=400)
+            from employees.views.common.utils import get_profile_hr_role_and_depts
+            ho_prof = get_profile_hr_role_and_depts(handover_emp_id)
+            if not ho_prof or not ho_prof.get('is_active', True):
+                return Response({"error": f"Assigned handover employee ({handover_emp_id}) was not found or is inactive."}, status=400)
+            handover_emp_id = ho_prof['employee_id']
+            handover_emp_name = ho_prof['name'] or handover_emp_name or handover_emp_id
+            handover_action = 'Pending'
+            initial_status = 'Pending Handover'
         else:
-            requester_role = applicant_role
-
-        # 3-Tier Hierarchical Approval routing (Incharge -> HOD -> AVP) using Global.backend_diagnostics_profile
-        dept_key = raw_dept_id or raw_dept
-        approvers_info = get_department_hr_approvers(dept_key) if dept_key else {'has_incharge': False, 'has_hod': False}
-        has_incharge = approvers_info['has_incharge']
-        has_hod = approvers_info['has_hod']
-
-        is_applicant_hod = requester_role in {'HR-R-HOD', 'HOD'} or (is_self_request and ctx.get('is_hod'))
-        is_applicant_inc = requester_role in {'HR-R-INC', 'INCHARGE', 'INC'} or (is_self_request and ctx.get('is_incharge'))
-
-        if is_applicant_hod:
-            # 1. HOD applies -> Routes directly to Top Management (AVP)!
-            initial_status = 'Pending AVP'
-        elif is_applicant_inc:
-            # 2. Incharge applies -> Routes directly to HOD (or AVP if no HOD)!
-            initial_status = 'Pending HOD' if has_hod else 'Pending AVP'
-        else:
-            # 3. Regular employee:
-            if has_incharge:
-                initial_status = 'Pending Incharge'
-            elif has_hod:
-                initial_status = 'Pending HOD'
-            else:
-                initial_status = 'Pending AVP'
+            dept_key = raw_dept_id or raw_dept
+            initial_status = _resolve_next_leave_status(employee_id, dept_key, request=request)
 
         start_str = request.data.get('start_date')
         end_str = request.data.get('end_date')
@@ -194,7 +268,7 @@ def apply_leave(request):
         except Exception as date_val_err:
             print("Date policy validation notice:", date_val_err)
 
-        LeaveRequest.objects.create(
+        leave_obj = LeaveRequest.objects.create(
             employee_id=employee_id,
             employee_name=emp_name,
             department=dept_name,
@@ -203,16 +277,59 @@ def apply_leave(request):
             end_date=end_str,
             leave_type=request.data.get('leave_type'),
             reason=request.data.get('reason'),
-            status=initial_status
+            status=initial_status,
+            handover_emp_id=handover_emp_id or None,
+            handover_emp_name=handover_emp_name or None,
+            handover_action=handover_action,
         )
+
+        # Notify assigned handover colleague if applicable
+        if handover_emp_id:
+            try:
+                from employees.views.mobile_app.notifications import get_notifications_collection, send_expo_push_notification
+                col = get_notifications_collection()
+                now_dt = datetime.now()
+                ho_title = "Leave Handover Request 🤝"
+                ho_msg = f"{emp_name or employee_id} ({dept_name}) assigned you for leave handover ({start_str} to {end_str}). Please accept or decline."
+                col.insert_one({
+                    "employee_id": str(handover_emp_id),
+                    "title": ho_title,
+                    "message": ho_msg,
+                    "category": "leave_handover",
+                    "is_read": False,
+                    "action_url": "",
+                    "created_at": now_dt.strftime('%Y-%m-%d %H:%M:%S'),
+                    "created_at_ts": now_dt.timestamp()
+                })
+                send_expo_push_notification(handover_emp_id, ho_title, ho_msg, {"category": "leave_handover", "leave_id": leave_obj.id})
+            except Exception as notif_e:
+                print("Handover notification warning:", notif_e)
+        else:
+            try:
+                from employees.views.mobile_app.notifications import notify_pending_approvers
+                notify_pending_approvers(
+                    initial_status,
+                    dept_id or dept_name,
+                    employee_id,
+                    "New Leave Request 📋",
+                    f"{emp_name or employee_id} ({dept_name}) requested {request.data.get('leave_type')} ({start_str} to {end_str}).",
+                    category="leave",
+                    extra_data={"leave_id": leave_obj.id},
+                )
+            except Exception as notif_e:
+                print("Approver leave notification warning:", notif_e)
+
         return Response({
             "message": "Leave requested successfully",
-            "status": initial_status
+            "status": initial_status,
+            "handover_emp_id": handover_emp_id or None,
+            "handover_emp_name": handover_emp_name or None,
         }, status=201)
     except Exception as e:
         import traceback
         traceback.print_exc()
         return Response({"error": str(e)}, status=500)
+
 
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
@@ -226,29 +343,13 @@ def my_leaves(request):
         reg = Register.objects.filter(employee_id=str(employee_id).strip()).first()
         reg_map = {str(employee_id).strip(): reg.department} if reg and reg.department else {}
 
-        data = [{
-            "id": l.id,
-            "employee_id": l.employee_id,
-            "employee_name": l.employee_name or (reg.name if reg else "Employee"),
-            "department": resolve_leave_department(l, reg_map),
-            "department_code": l.department_id or l.department,
-            "start_date": l.start_date,
-            "end_date": l.end_date,
-            "days_requested": (l.end_date - l.start_date).days + 1 if (l.start_date and l.end_date) else 1,
-            "leave_type": l.leave_type,
-            "reason": l.reason,
-            "status": l.status,
-            "applied_on": l.applied_on,
-            "reviewed_by_name": l.reviewed_by_name,
-            "incharge_name": getattr(l, 'incharge_name', None),
-            "hod_name": getattr(l, 'hod_name', None),
-            "avp_name": getattr(l, 'avp_name', None),
-        } for l in leaves]
+        data = [_serialize_leave_item(l, resolve_leave_department(l, reg_map)) for l in leaves]
         return Response(data, status=200)
     except Exception as e:
         import traceback
         traceback.print_exc()
         return Response({"error": str(e)}, status=500)
+
 
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
@@ -275,6 +376,8 @@ def pending_leaves(request):
             # 1. AVP Level: View HOD leaves and leaves from departments without HOD (Pending AVP / Pending)
             if status_filter and status_filter != 'All':
                 leaves = [l for l in leaves if (l.status or '').lower() == status_filter.lower()]
+            elif status_filter == 'All':
+                leaves = [l for l in leaves if (l.status or '') != 'Pending Handover']
             else:
                 leaves = [l for l in leaves if (l.status or '').lower() in ['pending avp', 'pending']]
             target_depts = [department] if department and department != 'All' else (assigned_depts or [])
@@ -296,6 +399,8 @@ def pending_leaves(request):
 
             if status_filter and status_filter != 'All':
                 leaves = [l for l in leaves if (l.status or '').lower() == status_filter.lower()]
+            elif status_filter == 'All':
+                leaves = [l for l in leaves if (l.status or '') != 'Pending Handover']
             else:
                 leaves = [l for l in leaves if (l.status or '').lower() in ['pending hod', 'pending']]
 
@@ -324,6 +429,8 @@ def pending_leaves(request):
                     leaves = [l for l in leaves if (l.status or '').lower() == 'approved' or str(getattr(l, 'incharge_id', '')).strip() == str(caller_id).strip() or (l.status or '') == 'Pending HOD']
                 else:
                     leaves = [l for l in leaves if (l.status or '').lower() == status_filter.lower()]
+            elif status_filter == 'All':
+                leaves = [l for l in leaves if (l.status or '') != 'Pending Handover']
             else:
                 leaves = [l for l in leaves if (l.status or '').lower() in ['pending incharge', 'pending']]
 
@@ -343,11 +450,13 @@ def pending_leaves(request):
                 leaves = []
 
         elif is_admin:
-            # 4. ADMIN: Full visibility
+            # 4. ADMIN: Full visibility (with AVP tagging for optional filtering)
             if status_filter and status_filter != 'All':
                 leaves = [l for l in leaves if (l.status or '').lower() == status_filter.lower()]
+            elif status_filter == 'All':
+                leaves = [l for l in leaves if (l.status or '') != 'Pending Handover']
             elif not status_filter:
-                leaves = [l for l in leaves if (l.status or '') in ['Pending', 'Pending Incharge', 'Pending HOD', 'Pending AVP']]
+                leaves = [l for l in leaves if (l.status or '') in ['Pending', 'Pending Admin', 'Pending Incharge', 'Pending HOD', 'Pending AVP']]
             if department and department != 'All':
                 dept_ctx = resolve_department_filter(department)
                 target_terms = dept_ctx['target_terms']
@@ -385,42 +494,51 @@ def pending_leaves(request):
             except Exception:
                 pass
 
-        data = [{
-            "id": l.id,
-            "employee_id": l.employee_id,
-            "employee_name": l.employee_name or prof_map.get(str(l.employee_id).strip()) or f"Employee #{l.employee_id}",
-            "department": resolve_leave_department(l, reg_map, dept_map),
-            "department_code": l.department_id or l.department,
-            "start_date": l.start_date,
-            "end_date": l.end_date,
-            "days_requested": (l.end_date - l.start_date).days + 1 if (l.start_date and l.end_date) else 1,
-            "leave_type": l.leave_type,
-            "reason": l.reason,
-            "status": l.status,
-            "applied_on": l.applied_on,
-            "reviewed_by_name": l.reviewed_by_name,
-            # Hierarchical approval fields
-            "incharge_id": getattr(l, 'incharge_id', None),
-            "incharge_name": getattr(l, 'incharge_name', None),
-            "incharge_action": getattr(l, 'incharge_action', None),
-            "incharge_remarks": getattr(l, 'incharge_remarks', None),
-            "incharge_date": getattr(l, 'incharge_date', None),
-            "hod_id": getattr(l, 'hod_id', None),
-            "hod_name": getattr(l, 'hod_name', None),
-            "hod_action": getattr(l, 'hod_action', None),
-            "hod_remarks": getattr(l, 'hod_remarks', None),
-            "hod_date": getattr(l, 'hod_date', None),
-            "avp_id": getattr(l, 'avp_id', None),
-            "avp_name": getattr(l, 'avp_name', None),
-            "avp_action": getattr(l, 'avp_action', None),
-            "avp_remarks": getattr(l, 'avp_remarks', None),
-            "avp_date": getattr(l, 'avp_date', None),
-        } for l in leaves]
+        avp_emp_ids = set()
+        try:
+            for reg in Register.objects.all():
+                r_role = str(getattr(reg, 'role', '') or '').upper()
+                if 'AVP' in r_role and getattr(reg, 'employee_id', None):
+                    avp_emp_ids.add(str(reg.employee_id).strip())
+        except Exception:
+            pass
+        try:
+            from employees.views.common.utils import get_mongo_client
+            client = get_mongo_client()
+            if client:
+                global_db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                avp_profs = list(global_db['backend_diagnostics_profile'].find(
+                    {
+                        '$or': [
+                            {'primaryRole': {'$in': ['HR-R-AVP', 'AVP']}},
+                            {'roles': {'$in': ['HR-R-AVP', 'AVP']}},
+                            {'additionalRoles': {'$in': ['HR-R-AVP', 'AVP']}},
+                            {'entitlements': {'$in': ['HR-R-AVP', 'AVP']}},
+                            {'role': {'$in': ['HR-R-AVP', 'AVP']}},
+                        ]
+                    },
+                    {'employeeId': 1}
+                ))
+                for p in avp_profs:
+                    if p.get('employeeId'):
+                        avp_emp_ids.add(str(p.get('employeeId')).strip())
+        except Exception:
+            pass
+
+        data = []
+        for l in leaves:
+            item = _serialize_leave_item(l, resolve_leave_department(l, reg_map, dept_map), prof_map)
+            item['is_avp_request'] = (
+                str(l.employee_id).strip() in avp_emp_ids
+                or (l.status or '') == 'Pending Admin'
+            )
+            data.append(item)
         return Response(data, status=200)
     except Exception as e:
         import traceback
         traceback.print_exc()
         return Response({"error": str(e)}, status=500)
+
 
 @api_view(['GET'])
 @permission_classes([HasRoleAndDataPermission])
@@ -507,32 +625,13 @@ def leave_history(request):
             except Exception:
                 pass
 
-        data = [{
-            "id": l.id,
-            "employee_id": l.employee_id,
-            "employee_name": l.employee_name or hist_prof_map.get(str(l.employee_id).strip()) or f"Employee #{l.employee_id}",
-            "department": resolve_leave_department(l, hist_reg_map, dept_map),
-            "department_code": l.department_id or l.department,
-            "start_date": l.start_date,
-            "end_date": l.end_date,
-            "days_requested": (l.end_date - l.start_date).days + 1 if (l.start_date and l.end_date) else 1,
-            "leave_type": l.leave_type,
-            "reason": l.reason,
-            "status": l.status,
-            "applied_on": l.applied_on,
-            "reviewed_by_name": l.reviewed_by_name,
-            "incharge_name": getattr(l, 'incharge_name', None),
-            "incharge_remarks": getattr(l, 'incharge_remarks', None),
-            "hod_name": getattr(l, 'hod_name', None),
-            "hod_remarks": getattr(l, 'hod_remarks', None),
-            "avp_name": getattr(l, 'avp_name', None),
-            "avp_remarks": getattr(l, 'avp_remarks', None),
-        } for l in leaves]
+        data = [_serialize_leave_item(l, resolve_leave_department(l, hist_reg_map, dept_map), hist_prof_map) for l in leaves]
         return Response(data, status=200)
     except Exception as e:
         import traceback
         traceback.print_exc()
         return Response({"error": str(e)}, status=500)
+
 
 @api_view(['PUT', 'POST'])
 @permission_classes([HasRoleAndDataPermission])
@@ -720,9 +819,9 @@ def update_leave_status(request, leave_id):
         except Exception as bal_err:
             print("Error updating leave balance in Mongo:", bal_err)
 
-        # Auto-create real-time notification for the employee
+        # Auto-create real-time notification + push for the employee (and HOD if Incharge recommended)
         try:
-            from employees.views.mobile_app.notifications import get_notifications_collection
+            from employees.views.mobile_app.notifications import get_notifications_collection, send_expo_push_notification, notify_pending_approvers
             col = get_notifications_collection()
             now_dt = datetime.now()
             start_str = leave.start_date.strftime('%d %b %Y') if hasattr(leave.start_date, 'strftime') else str(leave.start_date)
@@ -749,6 +848,23 @@ def update_leave_status(request, leave_id):
                 "created_at": now_dt.strftime('%Y-%m-%d %H:%M:%S'),
                 "created_at_ts": now_dt.timestamp()
             })
+            send_expo_push_notification(
+                leave.employee_id,
+                title,
+                message,
+                {"category": "leave", "leave_id": leave.id},
+            )
+            if is_incharge and status_val == 'Approved':
+                dept_key = getattr(leave, 'department_id', '') or getattr(leave, 'department', '')
+                notify_pending_approvers(
+                    'Pending HOD',
+                    dept_key,
+                    leave.employee_id,
+                    "Leave Forwarded to HOD 📋",
+                    f"{getattr(leave, 'employee_name', None) or leave.employee_id}'s {leave.leave_type} ({start_str} to {end_str}) was recommended by Incharge {reviewer_name}.",
+                    category="leave",
+                    extra_data={"leave_id": leave.id},
+                )
         except Exception as notif_err:
             print("Error pushing leave notification", notif_err)
             
@@ -759,6 +875,7 @@ def update_leave_status(request, leave_id):
         import traceback
         traceback.print_exc()
         return Response({"error": str(e)}, status=500)
+
 
 
 @api_view(['GET'])
@@ -1771,3 +1888,419 @@ def sync_all_leave_balances(request):
         'errors_count': len(errors)
     }, status=status.HTTP_200_OK)
 
+
+@api_view(['GET'])
+@permission_classes([HasRoleAndDataPermission])
+def handover_candidates(request):
+    """
+    Returns active employees for handover/substitute selection when applying for leave.
+    Prioritizes same-department colleagues first; supports ?scope=dept|all and ?search=.
+    """
+    try:
+        from employees.views.common.utils import (
+            get_mongo_client,
+            get_cached_reference_maps,
+            _is_profile_active,
+            get_profile_hr_role_and_depts,
+        )
+
+        caller_id = str(
+            getattr(request, 'authenticated_employee_id', None)
+            or request.GET.get('employee_id')
+            or ''
+        ).strip()
+        scope = str(request.GET.get('scope') or 'dept').strip().lower()
+        search = str(request.GET.get('search') or '').strip().lower()
+
+        client = get_mongo_client()
+        if not client:
+            return Response([], status=200)
+        db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+        dept_map, desig_map, _ = get_cached_reference_maps()
+
+        caller_dept = ''
+        if caller_id:
+            caller_prof = get_profile_hr_role_and_depts(caller_id, db=db)
+            if caller_prof:
+                caller_dept = str(caller_prof.get('department') or '').strip()
+
+        profs = list(db['backend_diagnostics_profile'].find(
+            {},
+            {'_id': 0, 'employeeId': 1, 'employeeName': 1, 'name': 1, 'department': 1, 'designation': 1, 'is_active': 1, 'status': 1}
+        ))
+
+        results = []
+        for p in profs:
+            if not _is_profile_active(p):
+                continue
+            eid = str(p.get('employeeId') or '').strip()
+            if not eid or eid == caller_id:
+                continue
+            ename = str(p.get('employeeName') or p.get('name') or eid).strip()
+            raw_d = str(p.get('department') or '').strip()
+            d_name = dept_map.get(raw_d, raw_d) or 'General'
+            raw_des = str(p.get('designation') or '').strip()
+            des_name = desig_map.get(raw_des, raw_des)
+
+            same_dept = bool(caller_dept and raw_d and raw_d.lower() == caller_dept.lower())
+            if scope == 'dept' and caller_dept and not search and not same_dept:
+                continue
+
+            if search:
+                hay = f"{eid} {ename} {d_name} {des_name}".lower()
+                if search not in hay:
+                    continue
+
+            results.append({
+                'employee_id': eid,
+                'employee_name': ename,
+                'department': d_name,
+                'department_code': raw_d,
+                'designation': des_name,
+                'same_dept': same_dept,
+            })
+
+        results.sort(key=lambda x: (0 if x['same_dept'] else 1, x['employee_name'].lower()))
+        return Response(results, status=200)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return Response({"error": str(e)}, status=500)
+
+
+
+@api_view(['GET'])
+@permission_classes([HasRoleAndDataPermission])
+def handover_requests(request):
+    """
+    Returns leave requests where the logged-in employee is assigned as handover/substitute.
+    """
+    try:
+        from employees.views.common.utils import get_cached_reference_maps, get_mongo_client
+
+        caller_id = str(
+            getattr(request, 'authenticated_employee_id', None)
+            or request.GET.get('employee_id')
+            or ''
+        ).strip()
+        if not caller_id:
+            return Response({"error": "Employee ID is required"}, status=400)
+
+        leaves = list(LeaveRequest.objects.filter(handover_emp_id=caller_id).order_by('-applied_on'))
+        emp_ids = [str(l.employee_id).strip() for l in leaves if l.employee_id]
+        reg_map = {
+            str(r.employee_id).strip(): (r.department or '')
+            for r in Register.objects.filter(employee_id__in=emp_ids)
+        }
+        dept_map, _, _ = get_cached_reference_maps()
+
+        prof_map = {}
+        missing = [str(l.employee_id).strip() for l in leaves if l.employee_id and not l.employee_name]
+        if missing:
+            try:
+                client = get_mongo_client()
+                if client:
+                    global_db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                    for p in global_db['backend_diagnostics_profile'].find({'employeeId': {'$in': missing}}, {'employeeId': 1, 'employeeName': 1}):
+                        prof_map[str(p.get('employeeId', '')).strip()] = p.get('employeeName')
+            except Exception:
+                pass
+
+        avp_emp_ids = set()
+        try:
+            for reg in Register.objects.all():
+                r_role = str(getattr(reg, 'role', '') or '').upper()
+                if 'AVP' in r_role and getattr(reg, 'employee_id', None):
+                    avp_emp_ids.add(str(reg.employee_id).strip())
+        except Exception:
+            pass
+        try:
+            from employees.views.common.utils import get_mongo_client
+            client = get_mongo_client()
+            if client:
+                global_db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                avp_profs = list(global_db['backend_diagnostics_profile'].find(
+                    {
+                        '$or': [
+                            {'primaryRole': {'$in': ['HR-R-AVP', 'AVP']}},
+                            {'roles': {'$in': ['HR-R-AVP', 'AVP']}},
+                            {'additionalRoles': {'$in': ['HR-R-AVP', 'AVP']}},
+                            {'entitlements': {'$in': ['HR-R-AVP', 'AVP']}},
+                            {'role': {'$in': ['HR-R-AVP', 'AVP']}},
+                        ]
+                    },
+                    {'employeeId': 1}
+                ))
+                for p in avp_profs:
+                    if p.get('employeeId'):
+                        avp_emp_ids.add(str(p.get('employeeId')).strip())
+        except Exception:
+            pass
+
+        data = []
+        for l in leaves:
+            item = _serialize_leave_item(l, resolve_leave_department(l, reg_map, dept_map), prof_map)
+            item['is_avp_request'] = (
+                str(l.employee_id).strip() in avp_emp_ids
+                or (l.status or '') == 'Pending Admin'
+            )
+            data.append(item)
+        return Response(data, status=200)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return Response({"error": str(e)}, status=500)
+
+
+
+@api_view(['POST'])
+@permission_classes([HasRoleAndDataPermission])
+def handover_action(request, leave_id):
+    """
+    Allows the assigned handover colleague to Accept (Approved) or Decline (Rejected) a leave handover.
+    On Accept, advances leave.status into the 3-tier hierarchy (Pending Incharge / Pending HOD / Pending AVP).
+    """
+    try:
+        from django.utils import timezone
+        from employees.views.common.utils import get_profile_hr_role_and_depts
+
+        caller_id = str(
+            getattr(request, 'authenticated_employee_id', None)
+            or request.data.get('employee_id')
+            or ''
+        ).strip()
+        action = str(request.data.get('action') or request.data.get('status') or '').strip()
+        remarks = str(request.data.get('remarks') or '').strip()
+
+        if action not in ['Approved', 'Rejected']:
+            return Response({"error": "Invalid action. Must be 'Approved' or 'Rejected'."}, status=400)
+
+        leave = LeaveRequest.objects.get(id=leave_id)
+        assigned_id = str(getattr(leave, 'handover_emp_id', '') or '').strip()
+        if not assigned_id or (caller_id and assigned_id != caller_id):
+            return Response({"error": "Only the assigned handover employee can respond to this request."}, status=403)
+
+        if leave.status != 'Pending Handover':
+            return Response({"error": f"Handover already processed (current status: {leave.status})."}, status=400)
+
+        ho_prof = get_profile_hr_role_and_depts(assigned_id)
+        ho_name = (ho_prof.get('name') if ho_prof else None) or getattr(leave, 'handover_emp_name', None) or assigned_id
+
+        leave.handover_action = action
+        leave.handover_remarks = remarks
+        leave.handover_date = timezone.now()
+        leave.handover_emp_name = ho_name
+
+        if action == 'Approved':
+            dept_key = getattr(leave, 'department_id', '') or getattr(leave, 'department', '')
+            next_status = _resolve_next_leave_status(leave.employee_id, dept_key)
+            leave.status = next_status
+            msg = f"Handover accepted by {ho_name}. Leave forwarded to {next_status}."
+            notif_title = "Leave Handover Accepted 🤝"
+            notif_msg = f"{ho_name} accepted your leave handover ({leave.start_date} to {leave.end_date}). Forwarded for {next_status}."
+        else:
+            leave.status = 'Rejected'
+            leave.reviewed_by_name = ho_name
+            msg = f"Handover declined by {ho_name}. Leave request marked Rejected."
+            notif_title = "Leave Handover Declined ❌"
+            rem_note = f" Remarks: {remarks}" if remarks else ""
+            notif_msg = f"{ho_name} declined your leave handover ({leave.start_date} to {leave.end_date}).{rem_note}"
+
+        leave.save()
+
+        # Notify applicant
+        try:
+            from employees.views.mobile_app.notifications import get_notifications_collection, send_expo_push_notification
+            col = get_notifications_collection()
+            now_dt = datetime.now()
+            col.insert_one({
+                "employee_id": str(leave.employee_id),
+                "title": notif_title,
+                "message": notif_msg,
+                "category": "leave",
+                "is_read": False,
+                "action_url": "",
+                "created_at": now_dt.strftime('%Y-%m-%d %H:%M:%S'),
+                "created_at_ts": now_dt.timestamp()
+            })
+            send_expo_push_notification(leave.employee_id, notif_title, notif_msg, {"category": "leave", "leave_id": leave.id})
+            if action == 'Approved':
+                from employees.views.mobile_app.notifications import notify_pending_approvers
+                dept_key = getattr(leave, 'department_id', '') or getattr(leave, 'department', '')
+                notify_pending_approvers(
+                    leave.status,
+                    dept_key,
+                    leave.employee_id,
+                    "New Leave Request (Handover Accepted) 📋",
+                    f"{getattr(leave, 'employee_name', None) or leave.employee_id}'s {leave.leave_type} ({leave.start_date} to {leave.end_date}) is ready for {leave.status} review.",
+                    category="leave",
+                    extra_data={"leave_id": leave.id},
+                )
+        except Exception as notif_e:
+            print("Handover response notification warning:", notif_e)
+
+        return Response({
+            "message": msg,
+            "status": leave.status,
+            "handover_action": leave.handover_action,
+            "handover_emp_name": ho_name,
+        }, status=200)
+    except LeaveRequest.DoesNotExist:
+        return Response({"error": "Leave request not found"}, status=404)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return Response({"error": str(e)}, status=500)
+
+
+
+
+
+@api_view(['POST'])
+@permission_classes([HasRoleAndDataPermission])
+def cancel_leave(request, leave_id):
+    """
+    Allows an employee to cancel their own leave request before final approval
+    (i.e. while status is Pending / Pending Handover / Pending Incharge / Pending HOD / Pending AVP / Pending Admin).
+    """
+    try:
+        from employees.views.common.utils import get_request_user_approval_context, get_profile_hr_role_and_depts
+        ctx = get_request_user_approval_context(request)
+        caller_id = str(ctx.get('employee_id') or request.data.get('employee_id') or '').strip()
+
+        leave = LeaveRequest.objects.get(id=leave_id)
+        if not caller_id or (str(leave.employee_id).strip() != caller_id and not ctx.get('is_admin')):
+            return Response({"error": "You can only cancel your own leave requests."}, status=403)
+
+        current_status = str(leave.status or '').strip()
+        if current_status in {'Approved', 'Rejected', 'Cancelled'}:
+            return Response(
+                {"error": f"Cannot cancel a leave request that is already {current_status}."},
+                status=400,
+            )
+
+        prof = get_profile_hr_role_and_depts(leave.employee_id)
+        emp_name = (prof.get('name') if prof else None) or getattr(leave, 'employee_name', None) or str(leave.employee_id)
+        cancel_reason = str(request.data.get('reason') or '').strip()
+        if not cancel_reason:
+            return Response({"error": "Cancellation reason is required."}, status=400)
+
+        previous_status = current_status
+        leave.status = 'Cancelled'
+        leave.admin_remarks = cancel_reason
+        leave.reviewed_by_name = emp_name
+        leave.save()
+
+        # Notify pending handover colleague or pending approver
+        if previous_status == 'Pending Handover' and getattr(leave, 'handover_emp_id', None) and getattr(leave, 'handover_action', '') == 'Pending':
+            try:
+                from employees.views.mobile_app.notifications import get_notifications_collection, send_expo_push_notification
+                col = get_notifications_collection()
+                now_dt = datetime.now()
+                notif_title = "Leave Handover Cancelled"
+                notif_msg = f"{emp_name} cancelled their leave request ({leave.start_date} to {leave.end_date})."
+                col.insert_one({
+                    "employee_id": str(leave.handover_emp_id),
+                    "title": notif_title,
+                    "message": notif_msg,
+                    "category": "leave",
+                    "is_read": False,
+                    "action_url": "",
+                    "created_at": now_dt.strftime('%Y-%m-%d %H:%M:%S'),
+                    "created_at_ts": now_dt.timestamp()
+                })
+                send_expo_push_notification(leave.handover_emp_id, notif_title, notif_msg, {"category": "leave", "leave_id": leave.id})
+            except Exception as notif_e:
+                print("Cancel leave notification warning:", notif_e)
+        elif previous_status.startswith('Pending'):
+            try:
+                from employees.views.mobile_app.notifications import notify_pending_approvers
+                dept_key = getattr(leave, 'department_id', '') or getattr(leave, 'department', '')
+                notify_pending_approvers(
+                    previous_status,
+                    dept_key,
+                    leave.employee_id,
+                    "Leave Request Cancelled",
+                    f"{emp_name} cancelled their {leave.leave_type} request ({leave.start_date} to {leave.end_date}). Reason: {cancel_reason}",
+                    category="leave",
+                    extra_data={"leave_id": leave.id},
+                )
+            except Exception as notif_e:
+                print("Cancel leave approver notification warning:", notif_e)
+
+        return Response({
+            "message": "Leave request cancelled successfully.",
+            "status": "Cancelled",
+            "id": leave.id,
+        }, status=200)
+    except LeaveRequest.DoesNotExist:
+        return Response({"error": "Leave request not found"}, status=404)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return Response({"error": str(e)}, status=500)
+
+
+def reroute_pending_leaves_for_departments(dept_keys_raw):
+    """
+    Re-evaluates and re-routes active un-reviewed pending leaves (Pending / Pending AVP / Pending HOD / Pending Incharge)
+    for the given department(s) whenever an HOD or Incharge is newly assigned.
+    """
+    raw = str(dept_keys_raw or '').strip()
+    if not raw:
+        return 0
+
+    try:
+        from employees.views.common.utils import resolve_department_filter, get_department_hr_approvers
+        from employees.views.mobile_app.notifications import notify_pending_approvers
+
+        dept_ctx = resolve_department_filter(raw)
+        is_match = dept_ctx['is_match']
+        matching_emp_ids = dept_ctx['matching_employee_ids'] or set()
+
+        candidates = list(LeaveRequest.objects.filter(
+            status__in=['Pending', 'Pending AVP', 'Pending HOD', 'Pending Incharge']
+        ))
+
+        updated_count = 0
+        for l in candidates:
+            if getattr(l, 'hod_action', None) or getattr(l, 'avp_action', None):
+                continue
+
+            eid = str(getattr(l, 'employee_id', '') or '').strip()
+            if not (
+                (matching_emp_ids and eid in matching_emp_ids)
+                or is_match(getattr(l, 'department', ''))
+                or is_match(getattr(l, 'department_id', ''))
+            ):
+                continue
+
+            dept_key = getattr(l, 'department_id', '') or getattr(l, 'department', '')
+            target_status = _resolve_next_leave_status(eid, dept_key)
+
+            # Never downgrade an Incharge-recommended leave back to Pending Incharge
+            if getattr(l, 'incharge_action', None) == 'Approved' and target_status == 'Pending Incharge':
+                approvers = get_department_hr_approvers(dept_key) if dept_key else {}
+                target_status = 'Pending HOD' if approvers.get('has_hod') else 'Pending AVP'
+
+            if target_status and target_status != l.status:
+                l.status = target_status
+                l.save()
+                updated_count += 1
+                try:
+                    emp_label = getattr(l, 'employee_name', None) or eid
+                    notify_pending_approvers(
+                        target_status,
+                        dept_key,
+                        eid,
+                        "Leave Routed for Your Review 📋",
+                        f"{emp_label}'s {l.leave_type} ({l.start_date} to {l.end_date}) has been routed to {target_status}.",
+                        category="leave",
+                        extra_data={"leave_id": l.id},
+                    )
+                except Exception:
+                    pass
+        return updated_count
+    except Exception as e:
+        print("reroute_pending_leaves_for_departments warning:", e)
+        return 0
