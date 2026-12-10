@@ -460,6 +460,13 @@ class LeaveRequest(AuditableModel):
     avp_remarks = models.TextField(null=True, blank=True)
     avp_date = models.DateTimeField(null=True, blank=True)
 
+    # Handover / Substitute Employee Pre-Approval Tracking
+    handover_emp_id = models.CharField(max_length=50, null=True, blank=True)
+    handover_emp_name = models.CharField(max_length=150, null=True, blank=True)
+    handover_action = models.CharField(max_length=50, null=True, blank=True)
+    handover_remarks = models.TextField(null=True, blank=True)
+    handover_date = models.DateTimeField(null=True, blank=True)
+
     def __str__(self):
         return f"{self.employee_id} - {self.leave_type} - {self.status}"
 

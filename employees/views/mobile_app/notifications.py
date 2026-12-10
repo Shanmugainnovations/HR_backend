@@ -113,6 +113,7 @@ def send_expo_push_notification(employee_ids, title, body, data=None):
                 "sound": "default",
                 "priority": "high",
                 "channelId": "default",
+                "interruptionLevel": "active",
                 "_displayInForeground": True,
                 "badge": 1,
                 "data": data or {}
@@ -137,8 +138,92 @@ def send_expo_push_notification(employee_ids, title, body, data=None):
             )
             total_sent += len(chunk)
             print(f"[ExpoPush] Dispatched chunk ({len(chunk)} tokens, cumulative: {total_sent}/{len(messages)}). Status: {response.status_code}")
+            try:
+                resp_json = response.json()
+                for ticket in (resp_json.get("data") or []):
+                    if isinstance(ticket, dict) and ticket.get("status") == "error":
+                        print(f"[ExpoPush] Ticket error: {ticket.get('message')} | details={ticket.get('details')}")
+            except Exception:
+                pass
     except Exception as err:
         print("Error sending Expo push notification:", err)
+
+
+def notify_pending_approvers(status_str, dept_key, applicant_id, title, message, category="leave", extra_data=None):
+    """
+    Sends in-app + Expo push notifications to the active approvers (Incharge / HOD / AVP / Admin)
+    responsible for the given pending status and department.
+    """
+    try:
+        from employees.views.common.utils import get_department_hr_approvers
+        from employees.models import Register
+
+        st = str(status_str or '').strip()
+        target_ids = set()
+
+        if st == 'Pending Incharge':
+            info = get_department_hr_approvers(dept_key) if dept_key else {}
+            for i in (info.get('incharges') or []):
+                eid_val = i.get('employeeId') or i.get('employee_id') if isinstance(i, dict) else i
+                if eid_val:
+                    target_ids.add(str(eid_val).strip())
+        elif st == 'Pending HOD':
+            info = get_department_hr_approvers(dept_key) if dept_key else {}
+            for i in (info.get('hods') or []):
+                eid_val = i.get('employeeId') or i.get('employee_id') if isinstance(i, dict) else i
+                if eid_val:
+                    target_ids.add(str(eid_val).strip())
+        elif st == 'Pending AVP':
+            for r in Register.objects.all():
+                if 'AVP' in str(getattr(r, 'role', '') or '').upper() and getattr(r, 'employee_id', None):
+                    target_ids.add(str(r.employee_id).strip())
+            try:
+                db = get_notifications_collection().database
+                for p in db['backend_diagnostics_profile'].find(
+                    {'$or': [{'primaryRole': {'$in': ['HR-R-AVP', 'AVP']}}, {'additionalRoles': {'$in': ['HR-R-AVP', 'AVP']}}]},
+                    {'employeeId': 1}
+                ):
+                    if p.get('employeeId'):
+                        target_ids.add(str(p['employeeId']).strip())
+            except Exception:
+                pass
+        elif st == 'Pending Admin':
+            for r in Register.objects.all():
+                r_up = str(getattr(r, 'role', '') or '').upper()
+                if r_up in {'SD-R-HR', 'HR-ADMIN', 'ADMIN', 'HR'} and getattr(r, 'employee_id', None):
+                    target_ids.add(str(r.employee_id).strip())
+            try:
+                db = get_notifications_collection().database
+                for p in db['backend_diagnostics_profile'].find(
+                    {'$or': [{'primaryRole': {'$in': ['SD-R-HR', 'HR-ADMIN', 'ADMIN']}}, {'additionalRoles': {'$in': ['SD-R-HR', 'HR-ADMIN', 'ADMIN']}}]},
+                    {'employeeId': 1}
+                ):
+                    if p.get('employeeId'):
+                        target_ids.add(str(p['employeeId']).strip())
+            except Exception:
+                pass
+
+        applicant_str = str(applicant_id or '').strip()
+        target_ids.discard(applicant_str)
+        target_ids.discard('')
+
+        if not target_ids:
+            return
+
+        for eid in target_ids:
+            create_in_app_notification(
+                employee_id=eid,
+                title=title,
+                message=message,
+                category=category,
+            )
+
+        payload_data = {"category": category}
+        if isinstance(extra_data, dict):
+            payload_data.update(extra_data)
+        send_expo_push_notification(list(target_ids), title, message, payload_data)
+    except Exception as e:
+        print("notify_pending_approvers warning:", e)
 
 
 @api_view(['POST'])

@@ -61,8 +61,9 @@ def my_attendance_report(request):
         )
         schedule_map = {s.date: all_shifts.get(s.shift_id) for s in schedules}
         
-        start_dt = ist_tz.localize(datetime.datetime.combine(start_date, datetime.time.min))
-        end_dt = ist_tz.localize(datetime.datetime.combine(end_date, datetime.time.max))
+        # Fetch from previous day to next day to correctly pair overnight night-shift punches
+        start_dt = ist_tz.localize(datetime.datetime.combine(start_date - datetime.timedelta(days=1), datetime.time.min))
+        end_dt = ist_tz.localize(datetime.datetime.combine(end_date + datetime.timedelta(days=1), datetime.time.max))
         
         # Get attendance logs
         logs = EmployeeAttendance.objects.filter(
@@ -71,11 +72,29 @@ def my_attendance_report(request):
             attendence_time__lte=end_dt
         ).order_by('attendence_time')
         
-        # Group punches by date in IST timezone
+        # Group punches by Shift Date in IST timezone (matches attendance_report_with_employee_details)
         punches_by_date = collections.defaultdict(list)
+        current_shift_date = None
+        last_in_time = None
+        noon_time = datetime.time(12, 0)
+
         for log in logs:
-            log_date = log.attendence_time.astimezone(ist_tz).date()
-            punches_by_date[log_date].append(log)
+            ist_time = log.attendence_time.astimezone(ist_tz)
+            punch_date = ist_time.date()
+            punch_type = log.attendence_type
+            assigned_date = punch_date
+
+            if punch_type == 'IN':
+                current_shift_date = punch_date
+                last_in_time = ist_time
+                assigned_date = current_shift_date
+            elif punch_type == 'OUT':
+                if current_shift_date and last_in_time and (ist_time - last_in_time).total_seconds() <= 16 * 3600:
+                    assigned_date = current_shift_date
+                elif ist_time.time() < noon_time:
+                    assigned_date = punch_date - datetime.timedelta(days=1)
+
+            punches_by_date[assigned_date].append(log)
             
         report_data = []
         curr_date = start_date

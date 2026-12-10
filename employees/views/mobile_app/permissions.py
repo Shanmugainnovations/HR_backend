@@ -10,7 +10,7 @@ from employees.views.common.utils import get_mongo_client, get_request_user_hod_
 from employees.views.authentication.auth import resolve_department_names
 from employees.models import Register
 from employees.decorators import token_required
-from .notifications import create_in_app_notification, send_expo_push_notification
+from .notifications import create_in_app_notification, send_expo_push_notification, notify_pending_approvers
 
 
 def resolve_perm_department(r_doc, reg_map=None, dept_map=None):
@@ -240,6 +240,15 @@ def submit_permission_request(request):
                 title=notif_sub_title,
                 body=notif_sub_msg,
                 data={"category": "permission", "request_id": req_id}
+            )
+            notify_pending_approvers(
+                initial_status,
+                raw_dept or dept_name,
+                employee_id,
+                "New 1-Hour Permission Request ⏱️",
+                f"{employee_name} ({dept_name}) requested 1-hour permission on {date_str} ({session}).",
+                category="permission",
+                extra_data={"request_id": req_id},
             )
         except Exception as push_err:
             print("[Permission] Error sending submit push:", push_err)
@@ -748,3 +757,59 @@ def review_permission_request(request):
     except Exception as e:
         print("Error reviewing permission request:", e)
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+def reroute_pending_permissions_for_departments(dept_keys_raw):
+    """
+    Re-evaluates active un-reviewed pending 1-hour permission requests when an HOD/Incharge
+    is assigned to a department.
+    """
+    raw = str(dept_keys_raw or '').strip()
+    if not raw:
+        return 0
+
+    try:
+        from employees.views.common.utils import resolve_department_filter, get_department_hr_approvers
+
+        dept_ctx = resolve_department_filter(raw)
+        is_match = dept_ctx['is_match']
+        matching_emp_ids = dept_ctx['matching_employee_ids'] or set()
+
+        requests_col = get_permissions_collection()
+        pending_docs = list(requests_col.find({
+            "status": {"$in": ["Pending", "Pending AVP", "Pending HOD", "Pending Incharge"]},
+            "hod_action": None,
+        }))
+
+        updated_count = 0
+        for doc in pending_docs:
+            eid = str(doc.get('employee_id', '') or '').strip()
+            if not (
+                (matching_emp_ids and eid in matching_emp_ids)
+                or is_match(doc.get('department', ''))
+                or is_match(doc.get('department_code', ''))
+            ):
+                continue
+
+            dept_key = doc.get('department_code') or doc.get('department') or ''
+            approvers = get_department_hr_approvers(dept_key) if dept_key else {'has_incharge': False, 'has_hod': False}
+
+            if doc.get('incharge_action') == 'Approved':
+                target_status = 'Pending HOD' if approvers.get('has_hod') else 'Pending AVP'
+            elif approvers.get('has_incharge'):
+                target_status = 'Pending Incharge'
+            elif approvers.get('has_hod'):
+                target_status = 'Pending HOD'
+            else:
+                target_status = 'Pending AVP'
+
+            if target_status != doc.get('status'):
+                requests_col.update_one(
+                    {"_id": doc["_id"]},
+                    {"$set": {"status": target_status}}
+                )
+                updated_count += 1
+        return updated_count
+    except Exception as e:
+        print("reroute_pending_permissions_for_departments warning:", e)
+        return 0

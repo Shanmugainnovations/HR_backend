@@ -43,6 +43,14 @@ PAGE_MAPPING = {
     '/_b_a_c_k_e_n_d/HRA/leaves/my-leaves/': 'HR-P-LEV-EMP',
     '/_b_a_c_k_e_n_d/HRA/leaves/balances/.*': 'HR-P-LEV-EMP',
     '/_b_a_c_k_e_n_d/HRA/leaves/balances/': 'HR-P-LEV-EMP',
+    '/_b_a_c_k_e_n_d/HRA/leaves/handover-candidates/.*': 'HR-P-LEV-EMP',
+    '/_b_a_c_k_e_n_d/HRA/leaves/handover-candidates/': 'HR-P-LEV-EMP',
+    '/_b_a_c_k_e_n_d/HRA/leaves/handover-requests/.*': 'HR-P-LEV-EMP',
+    '/_b_a_c_k_e_n_d/HRA/leaves/handover-requests/': 'HR-P-LEV-EMP',
+    '/_b_a_c_k_e_n_d/HRA/leaves/[^/]+/handover-action/.*': 'HR-P-LEV-EMP',
+    '/_b_a_c_k_e_n_d/HRA/leaves/[^/]+/handover-action/': 'HR-P-LEV-EMP',
+    '/_b_a_c_k_e_n_d/HRA/leaves/[^/]+/cancel/.*': 'HR-P-LEV-EMP',
+    '/_b_a_c_k_e_n_d/HRA/leaves/[^/]+/cancel/': 'HR-P-LEV-EMP',
     '/_b_a_c_k_e_n_d/HRA/employee/leave-balances/.*': 'HR-P-LEV-EMP',
     '/_b_a_c_k_e_n_d/HRA/employee/leave-balances/': 'HR-P-LEV-EMP',
 
@@ -229,6 +237,7 @@ PAGE_MAPPING = {
     '/_b_a_c_k_e_n_d/HRA/data-entitlements/.*': 'GL-P-EP',
     '/_b_a_c_k_e_n_d/HRA/data-entitlements/': 'GL-P-EP',
     '/_b_a_c_k_e_n_d/HRA/serve-file/.*': 'GL-P-EP',
+    '/_b_a_c_k_e_n_d/HRA/serve_file/.*': 'GL-P-EP',
     '/_b_a_c_k_e_n_d/HRA/gridfs/.*': 'GL-P-EP',
     '/_b_a_c_k_e_n_d/HRA/download-gridfs/.*': 'GL-P-EP',
 

@@ -333,7 +333,22 @@ def registration(request):
                     {'employee_id': emp_str},
                     {'$set': {'assigned_departments': str(request.data.get('assigned_departments') or '')}}
                 )
-                return Response({"message": "Approver departments updated successfully in profile", "id": emp_str}, status=200)
+                assigned_str = str(request.data.get('assigned_departments') or '')
+                reassigned_leaves = 0
+                reassigned_permissions = 0
+                try:
+                    from employees.views.leave_management.leave_views import reroute_pending_leaves_for_departments
+                    from employees.views.mobile_app.permissions import reroute_pending_permissions_for_departments
+                    reassigned_leaves = reroute_pending_leaves_for_departments(assigned_str)
+                    reassigned_permissions = reroute_pending_permissions_for_departments(assigned_str)
+                except Exception as reroute_err:
+                    print("Approver reroute warning:", reroute_err)
+                return Response({
+                    "message": "Approver departments updated successfully in profile",
+                    "id": emp_str,
+                    "reassigned_leaves": reassigned_leaves,
+                    "reassigned_permissions": reassigned_permissions,
+                }, status=200)
 
             user = None
             if user_id:
