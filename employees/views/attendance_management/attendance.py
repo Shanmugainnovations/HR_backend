@@ -166,7 +166,13 @@ def attendance_report_with_employee_details(request):
             raw_time = r.get('attendence_time')
             if not raw_time:
                 continue
-            ist_time = raw_time.astimezone(IST) if hasattr(raw_time, 'astimezone') else to_ist(raw_time)
+            if isinstance(raw_time, datetime):
+                if raw_time.tzinfo is None:
+                    ist_time = pytz.UTC.localize(raw_time).astimezone(IST)
+                else:
+                    ist_time = raw_time.astimezone(IST)
+            else:
+                ist_time = to_ist(raw_time)
             if not ist_time:
                 continue
             punch_date = ist_time.date()

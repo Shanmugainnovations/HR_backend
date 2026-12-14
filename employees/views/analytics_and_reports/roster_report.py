@@ -470,7 +470,7 @@ def preview_roster_xlsx(request):
                             # If the department is not found in shift config, we only use global check
                             # But if the department IS configured, we must match its shifts.
                             is_valid = exists_globally
-                            if dept_name_upper in dept_shift_map:
+                            if dept_name_upper in dept_shift_map and shift_name != 'OFF':
                                 is_valid = shift_name in dept_shift_map[dept_name_upper]
                             
                             emp_preview["shifts"][date_str] = {

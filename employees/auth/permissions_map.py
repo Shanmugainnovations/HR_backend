@@ -57,6 +57,8 @@ PAGE_MAPPING = {
     # Configuration & Quota Setup (Admin Only)
     '/_b_a_c_k_e_n_d/HRA/leaves/policies/.*': 'HR-P-LEV-CFG',
     '/_b_a_c_k_e_n_d/HRA/leaves/policies/': 'HR-P-LEV-CFG',
+    '/_b_a_c_k_e_n_d/HRA/leaves/email-alerts/.*': 'HR-P-LEV-CFG',
+    '/_b_a_c_k_e_n_d/HRA/leaves/email-alerts/': 'HR-P-LEV-CFG',
     '/_b_a_c_k_e_n_d/HRA/leaves/sync-balances/.*': 'HR-P-LEV-CFG',
     '/_b_a_c_k_e_n_d/HRA/leaves/sync-balances/': 'HR-P-LEV-CFG',
     '/_b_a_c_k_e_n_d/HRA/leave-types/.*': 'HR-P-LEV-CFG',
