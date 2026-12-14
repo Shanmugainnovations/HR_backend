@@ -95,6 +95,12 @@ from .leave_management.leave_views import (
     handover_action,
     cancel_leave,
 )
+from .leave_management.leave_email_alerts import (
+    leave_email_alerts,
+    leave_email_alert_detail,
+    test_leave_email_alert,
+    leave_email_alert_logs,
+)
 from .analytics_and_reports.reports import roster_attendance_report
 from .analytics_and_reports.roster_report import (
     export_roster_csv,

@@ -133,10 +133,30 @@ def _resolve_next_leave_status(employee_id, dept_key, ctx=None, request=None):
     return 'Pending AVP'
 
 
+def _fmt_ist_dt(dt_val):
+    if not dt_val:
+        return None
+    try:
+        import pytz
+        ist_tz = pytz.timezone('Asia/Kolkata')
+        if hasattr(dt_val, 'tzinfo') and dt_val.tzinfo is None:
+            dt_val = pytz.UTC.localize(dt_val)
+        if hasattr(dt_val, 'astimezone'):
+            return dt_val.astimezone(ist_tz).strftime('%d %b %Y, %I:%M %p')
+        return str(dt_val)
+    except Exception:
+        return str(dt_val)
+
+
 def _serialize_leave_item(l, dept_val, prof_map=None):
     """Uniform serializer for LeaveRequest across my_leaves, pending_leaves, leave_history, handover_requests."""
     eid = str(l.employee_id).strip()
     fallback_name = (prof_map or {}).get(eid) or f"Employee #{l.employee_id}"
+    applied_on = getattr(l, 'applied_on', None)
+    handover_date = getattr(l, 'handover_date', None)
+    incharge_date = getattr(l, 'incharge_date', None)
+    hod_date = getattr(l, 'hod_date', None)
+    avp_date = getattr(l, 'avp_date', None)
     return {
         "id": l.id,
         "employee_id": l.employee_id,
@@ -149,28 +169,33 @@ def _serialize_leave_item(l, dept_val, prof_map=None):
         "leave_type": l.leave_type,
         "reason": l.reason,
         "status": l.status,
-        "applied_on": l.applied_on,
+        "applied_on": applied_on,
+        "applied_on_str": _fmt_ist_dt(applied_on),
         "reviewed_by_name": l.reviewed_by_name,
         "handover_emp_id": getattr(l, 'handover_emp_id', None),
         "handover_emp_name": getattr(l, 'handover_emp_name', None),
         "handover_action": getattr(l, 'handover_action', None),
         "handover_remarks": getattr(l, 'handover_remarks', None),
-        "handover_date": getattr(l, 'handover_date', None),
+        "handover_date": handover_date,
+        "handover_date_str": _fmt_ist_dt(handover_date),
         "incharge_id": getattr(l, 'incharge_id', None),
         "incharge_name": getattr(l, 'incharge_name', None),
         "incharge_action": getattr(l, 'incharge_action', None),
         "incharge_remarks": getattr(l, 'incharge_remarks', None),
-        "incharge_date": getattr(l, 'incharge_date', None),
+        "incharge_date": incharge_date,
+        "incharge_date_str": _fmt_ist_dt(incharge_date),
         "hod_id": getattr(l, 'hod_id', None),
         "hod_name": getattr(l, 'hod_name', None),
         "hod_action": getattr(l, 'hod_action', None),
         "hod_remarks": getattr(l, 'hod_remarks', None),
-        "hod_date": getattr(l, 'hod_date', None),
+        "hod_date": hod_date,
+        "hod_date_str": _fmt_ist_dt(hod_date),
         "avp_id": getattr(l, 'avp_id', None),
         "avp_name": getattr(l, 'avp_name', None),
         "avp_action": getattr(l, 'avp_action', None),
         "avp_remarks": getattr(l, 'avp_remarks', None),
-        "avp_date": getattr(l, 'avp_date', None),
+        "avp_date": avp_date,
+        "avp_date_str": _fmt_ist_dt(avp_date),
     }
 
 
@@ -867,6 +892,13 @@ def update_leave_status(request, leave_id):
                 )
         except Exception as notif_err:
             print("Error pushing leave notification", notif_err)
+
+        if final_approved:
+            try:
+                from employees.views.leave_management.leave_email_alerts import trigger_leave_email_alerts
+                trigger_leave_email_alerts(leave, event_type='approved', approver_name=reviewer_name)
+            except Exception as email_err:
+                print("Leave approval email alert warning:", email_err)
             
         return Response({"message": action_msg or f"Leave {status_val}", "status": leave.status}, status=200)
     except LeaveRequest.DoesNotExist:
