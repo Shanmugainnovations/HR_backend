@@ -94,6 +94,8 @@ from .leave_management.leave_views import (
     handover_requests,
     handover_action,
     cancel_leave,
+    approved_leaves_for_revert,
+    revert_approved_leave,
 )
 from .leave_management.leave_email_alerts import (
     leave_email_alerts,
@@ -126,6 +128,10 @@ from .mobile_app import (
     get_my_permission_requests,
     get_pending_permission_requests,
     review_permission_request
+)
+from .mobile_app.permissions import (
+    approved_permissions_for_revert,
+    revert_approved_permission,
 )
 from .mobile_app.notifications import (
     get_employee_notifications,
