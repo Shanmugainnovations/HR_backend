@@ -11,10 +11,12 @@ from employees.views.common.utils import resolve_department_filter
 from django.utils import timezone
 from datetime import datetime, timedelta
 
-def resolve_leave_department(leave_obj, reg_map=None, dept_map=None):
-    raw_dept = getattr(leave_obj, 'department', '') or getattr(leave_obj, 'department_id', '')
+def resolve_leave_department(leave_obj, reg_map=None, dept_map=None, prof_dept_map=None):
+    eid = str(getattr(leave_obj, 'employee_id', '')).strip()
+    prof_dept = prof_dept_map.get(eid) if prof_dept_map else ''
+    raw_dept = prof_dept or getattr(leave_obj, 'department', '') or getattr(leave_obj, 'department_id', '')
     if (not raw_dept or str(raw_dept).strip() == '') and reg_map:
-        raw_dept = reg_map.get(str(getattr(leave_obj, 'employee_id', '')).strip(), '')
+        raw_dept = reg_map.get(eid, '')
     
     if not raw_dept:
         return "General"
@@ -27,6 +29,30 @@ def resolve_leave_department(leave_obj, reg_map=None, dept_map=None):
     if not resolved or resolved == "Unassigned":
         return str(raw_dept) if not str(raw_dept).upper().startswith("DEPT") else "General"
     return resolved
+
+
+def _get_profile_dept_map(emp_ids):
+    """Fetch each employee's primary profile department from Global.backend_diagnostics_profile."""
+    clean_ids = list({str(e).strip() for e in (emp_ids or []) if str(e or '').strip()})
+    if not clean_ids:
+        return {}
+    dept_by_emp = {}
+    try:
+        from employees.views.common.utils import get_mongo_client
+        client = get_mongo_client()
+        if client:
+            global_db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+            for p in global_db['backend_diagnostics_profile'].find(
+                {'employeeId': {'$in': clean_ids}},
+                {'employeeId': 1, 'department': 1}
+            ):
+                eid = str(p.get('employeeId', '')).strip()
+                pdept = str(p.get('department') or '').strip()
+                if eid and pdept:
+                    dept_by_emp[eid] = pdept
+    except Exception:
+        pass
+    return dept_by_emp
 
 @api_view(['GET', 'POST'])
 @permission_classes([HasRoleAndDataPermission])
@@ -196,6 +222,7 @@ def _serialize_leave_item(l, dept_val, prof_map=None):
         "avp_remarks": getattr(l, 'avp_remarks', None),
         "avp_date": avp_date,
         "avp_date_str": _fmt_ist_dt(avp_date),
+        "admin_remarks": getattr(l, 'admin_remarks', None),
     }
 
 
@@ -367,8 +394,9 @@ def my_leaves(request):
         leaves = LeaveRequest.objects.filter(employee_id=employee_id).order_by('-applied_on')
         reg = Register.objects.filter(employee_id=str(employee_id).strip()).first()
         reg_map = {str(employee_id).strip(): reg.department} if reg and reg.department else {}
+        prof_dept_map = _get_profile_dept_map([employee_id])
 
-        data = [_serialize_leave_item(l, resolve_leave_department(l, reg_map)) for l in leaves]
+        data = [_serialize_leave_item(l, resolve_leave_department(l, reg_map, prof_dept_map=prof_dept_map)) for l in leaves]
         return Response(data, status=200)
     except Exception as e:
         import traceback
@@ -550,9 +578,10 @@ def pending_leaves(request):
         except Exception:
             pass
 
+        prof_dept_map = _get_profile_dept_map(emp_ids)
         data = []
         for l in leaves:
-            item = _serialize_leave_item(l, resolve_leave_department(l, reg_map, dept_map), prof_map)
+            item = _serialize_leave_item(l, resolve_leave_department(l, reg_map, dept_map, prof_dept_map), prof_map)
             item['is_avp_request'] = (
                 str(l.employee_id).strip() in avp_emp_ids
                 or (l.status or '') == 'Pending Admin'
@@ -630,27 +659,30 @@ def leave_history(request):
         from employees.views.common.utils import get_cached_reference_maps
         dept_map, _, _ = get_cached_reference_maps()
 
-        missing_hist_eids = [str(l.employee_id).strip() for l in leaves if l.employee_id and not l.employee_name]
         hist_prof_map = {}
-        if missing_hist_eids:
+        hist_prof_dept_map = {}
+        if hist_emp_ids:
             try:
                 from employees.views.common.utils import get_mongo_client
                 client = get_mongo_client()
                 if client:
                     global_db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
                     profs = list(global_db['backend_diagnostics_profile'].find(
-                        {'employeeId': {'$in': missing_hist_eids}},
-                        {'employeeId': 1, 'employeeName': 1, 'name': 1}
+                        {'employeeId': {'$in': hist_emp_ids}},
+                        {'employeeId': 1, 'employeeName': 1, 'name': 1, 'department': 1}
                     ))
                     for p in profs:
                         eid = str(p.get('employeeId', '')).strip()
                         pname = p.get('employeeName') or p.get('name')
+                        pdept = str(p.get('department') or '').strip()
                         if eid and pname:
                             hist_prof_map[eid] = pname
+                        if eid and pdept:
+                            hist_prof_dept_map[eid] = pdept
             except Exception:
                 pass
 
-        data = [_serialize_leave_item(l, resolve_leave_department(l, hist_reg_map, dept_map), hist_prof_map) for l in leaves]
+        data = [_serialize_leave_item(l, resolve_leave_department(l, hist_reg_map, dept_map, hist_prof_dept_map), hist_prof_map) for l in leaves]
         return Response(data, status=200)
     except Exception as e:
         import traceback
@@ -777,13 +809,18 @@ def update_leave_status(request, leave_id):
                     )
                 
                 if leave_shift and employee_obj:
+                    from employees.views.common.utils import get_mongo_client
+                    roster_snapshot = {}
                     current_date = start_date_obj
                     while current_date <= end_date_obj:
-                        sched = EmployeeShiftSchedule.objects.filter(employee=employee_obj, date=current_date).first()
+                        sched = EmployeeShiftSchedule.objects.filter(employee=employee_obj, date=current_date).select_related('shift').first()
+                        date_key = current_date.strftime('%Y-%m-%d')
                         if sched:
+                            roster_snapshot[date_key] = sched.shift_id if sched.shift_id else None
                             sched.shift = leave_shift
                             sched.save()
                         else:
+                            roster_snapshot[date_key] = None
                             last_sched = EmployeeShiftSchedule.objects.order_by('-id').first()
                             new_id = (last_sched.id + 1) if last_sched else 1
                             EmployeeShiftSchedule.objects.create(
@@ -793,6 +830,23 @@ def update_leave_status(request, leave_id):
                                 shift=leave_shift
                             )
                         current_date += timedelta(days=1)
+
+                    try:
+                        snap_client = get_mongo_client()
+                        if snap_client and roster_snapshot:
+                            snap_db = snap_client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                            snap_db['hr_leave_roster_snapshots'].update_one(
+                                {'leave_id': leave.id},
+                                {'$set': {
+                                    'leave_id': leave.id,
+                                    'employee_id': str(leave.employee_id).strip(),
+                                    'shifts': roster_snapshot,
+                                    'saved_at': datetime.now(),
+                                }},
+                                upsert=True,
+                            )
+                    except Exception as snap_e:
+                        print("Roster snapshot save warning:", snap_e)
             except Exception as roster_e:
                 import traceback
                 traceback.print_exc()
@@ -2069,9 +2123,10 @@ def handover_requests(request):
         except Exception:
             pass
 
+        ho_prof_dept_map = _get_profile_dept_map([getattr(l, 'employee_id', '') for l in leaves])
         data = []
         for l in leaves:
-            item = _serialize_leave_item(l, resolve_leave_department(l, reg_map, dept_map), prof_map)
+            item = _serialize_leave_item(l, resolve_leave_department(l, reg_map, dept_map, ho_prof_dept_map), prof_map)
             item['is_avp_request'] = (
                 str(l.employee_id).strip() in avp_emp_ids
                 or (l.status or '') == 'Pending Admin'
@@ -2336,3 +2391,302 @@ def reroute_pending_leaves_for_departments(dept_keys_raw):
     except Exception as e:
         print("reroute_pending_leaves_for_departments warning:", e)
         return 0
+
+
+@api_view(['GET'])
+@permission_classes([HasRoleAndDataPermission])
+def approved_leaves_for_revert(request):
+    """
+    Admin-only endpoint: lists Approved leave requests with optional filters
+    (search, department, from_date, to_date, leave_type) for reverting.
+    """
+    try:
+        from django.db.models import Q
+        from employees.views.common.utils import (
+            get_request_user_approval_context,
+            resolve_department_filter,
+            get_cached_reference_maps,
+            get_mongo_client,
+        )
+
+        ctx = get_request_user_approval_context(request)
+        if not ctx.get('is_admin'):
+            return Response({"error": "Only Admin can access approved leave revert list."}, status=403)
+
+        search = str(request.GET.get('search') or '').strip()
+        department = str(request.GET.get('department') or '').strip()
+        from_date = str(request.GET.get('from_date') or '').strip()
+        to_date = str(request.GET.get('to_date') or '').strip()
+        leave_type = str(request.GET.get('leave_type') or '').strip()
+
+        leaves = LeaveRequest.objects.filter(status='Approved')
+
+        if search:
+            leaves = leaves.filter(Q(employee_id__icontains=search) | Q(employee_name__icontains=search))
+        if leave_type and leave_type != 'All':
+            leaves = leaves.filter(leave_type__icontains=leave_type)
+        if department and department != 'All':
+            dept_ctx = resolve_department_filter(department)
+            q_dept = Q()
+            if dept_ctx.get('matching_employee_ids'):
+                q_dept |= Q(employee_id__in=dept_ctx['matching_employee_ids'])
+            for t in dept_ctx.get('target_terms', []):
+                q_dept |= Q(department__icontains=t) | Q(department_id__icontains=t)
+            leaves = leaves.filter(q_dept)
+        if from_date:
+            leaves = leaves.filter(end_date__gte=from_date)
+        if to_date:
+            leaves = leaves.filter(start_date__lte=to_date)
+
+        leaves = leaves.order_by('-start_date', '-id')[:300]
+
+        emp_ids = [str(l.employee_id).strip() for l in leaves if l.employee_id]
+        reg_map = {
+            str(r.employee_id).strip(): (r.department or '')
+            for r in Register.objects.filter(employee_id__in=emp_ids)
+        }
+        dept_map, _, _ = get_cached_reference_maps()
+
+        missing_eids = [str(l.employee_id).strip() for l in leaves if l.employee_id and not l.employee_name]
+        prof_map = {}
+        if missing_eids:
+            try:
+                client = get_mongo_client()
+                if client:
+                    global_db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                    for p in global_db['backend_diagnostics_profile'].find(
+                        {'employeeId': {'$in': missing_eids}},
+                        {'employeeId': 1, 'employeeName': 1, 'name': 1}
+                    ):
+                        eid = str(p.get('employeeId', '')).strip()
+                        pname = p.get('employeeName') or p.get('name')
+                        if eid and pname:
+                            prof_map[eid] = pname
+            except Exception:
+                pass
+
+        prof_dept_map = _get_profile_dept_map(emp_ids)
+        data = [_serialize_leave_item(l, resolve_leave_department(l, reg_map, dept_map, prof_dept_map), prof_map) for l in leaves]
+        return Response(data, status=200)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return Response({"error": str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([HasRoleAndDataPermission])
+def revert_approved_leave(request, leave_id):
+    """
+    Admin-only endpoint: reverts an Approved leave request and rolls back:
+    1. Leave shift entries in EmployeeShiftSchedule within [start_date, end_date]
+    2. Deducted leave balance in Global.employees_leave_balance (for non-COL & start_date >= 2026-11-26)
+    3. LeaveRequest status -> Cancelled (default) or Pending (re-opened)
+    4. Writes audit log to Global.hr_revert_audit_logs and notifies the employee.
+    """
+    try:
+        from datetime import date as date_cls
+        from django.utils import timezone
+        from employees.views.common.utils import get_request_user_approval_context, get_mongo_client
+
+        ctx = get_request_user_approval_context(request)
+        if not ctx.get('is_admin'):
+            return Response({"error": "Only Admin can revert approved leaves."}, status=403)
+
+        reason = str(request.data.get('reason') or '').strip()
+        if not reason:
+            return Response({"error": "Revert reason is required."}, status=400)
+
+        mode = str(request.data.get('target_status') or 'Cancelled').strip()
+        if mode not in ('Cancelled', 'Pending'):
+            return Response({"error": "target_status must be 'Cancelled' or 'Pending'."}, status=400)
+
+        leave = LeaveRequest.objects.get(id=leave_id)
+        if leave.status != 'Approved':
+            return Response({"error": f"Only Approved leaves can be reverted (current status: {leave.status})."}, status=400)
+
+        reg_user = ctx.get('user')
+        admin_name = str(
+            request.data.get('reviewer_name')
+            or (getattr(reg_user, 'name', None) if reg_user else None)
+            or 'Admin'
+        ).strip()
+        admin_id = str(ctx.get('employee_id') or '').strip()
+        now_dt = timezone.now()
+
+        mongo_client = None
+        try:
+            mongo_client = get_mongo_client()
+        except Exception:
+            mongo_client = None
+
+        # 1. Rollback Duty Roster leave shifts in [start_date, end_date]
+        #    If a pre-approval shift snapshot exists, restore the original shift; otherwise delete the leave shift.
+        roster_removed = 0
+        roster_restored = 0
+        snapshot_shifts = {}
+        if mongo_client:
+            try:
+                snap_db = mongo_client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                snap_doc = snap_db['hr_leave_roster_snapshots'].find_one({'leave_id': leave.id})
+                if snap_doc and isinstance(snap_doc.get('shifts'), dict):
+                    snapshot_shifts = snap_doc['shifts']
+            except Exception as snap_e:
+                print("Roster snapshot read warning:", snap_e)
+
+        if leave.start_date and leave.end_date:
+            emp_obj = Employee.objects.filter(employee_id=str(leave.employee_id).strip()).first()
+            if emp_obj:
+                leave_shift_names = {'SL', 'EL', 'PH', 'COL', 'CL', 'ML', 'COFF', 'LEAVE'}
+                if leave.leave_type:
+                    leave_shift_names.add(str(leave.leave_type).strip().upper())
+                scheds = EmployeeShiftSchedule.objects.filter(
+                    employee=emp_obj,
+                    date__gte=leave.start_date,
+                    date__lte=leave.end_date,
+                ).select_related('shift')
+                for sc in scheds:
+                    sname = (sc.shift.name if sc.shift else '').strip().upper()
+                    if sname in leave_shift_names:
+                        date_key = sc.date.strftime('%Y-%m-%d') if hasattr(sc.date, 'strftime') else str(sc.date)
+                        prev_shift_id = snapshot_shifts.get(date_key)
+                        if prev_shift_id is not None:
+                            prev_shift_obj = Shift.objects.filter(id=prev_shift_id).first()
+                            if prev_shift_obj:
+                                sc.shift = prev_shift_obj
+                                sc.save()
+                                roster_restored += 1
+                                continue
+                        sc.delete()
+                        roster_removed += 1
+
+        # 2. Rollback Leave Balance in Global.employees_leave_balance
+        leave_days = (leave.end_date - leave.start_date).days + 1 if (leave.start_date and leave.end_date) else 1.0
+        ltype_upper = str(leave.leave_type or '').upper().strip()
+        type_key = None
+        if 'NH' in ltype_upper or 'HOLIDAY' in ltype_upper or 'PH' in ltype_upper:
+            type_key = 'NH'
+        elif 'SL' in ltype_upper or 'SICK' in ltype_upper or 'CL' in ltype_upper or 'CASUAL' in ltype_upper:
+            type_key = 'SL'
+        elif 'EL' in ltype_upper or 'EARNED' in ltype_upper:
+            type_key = 'EL'
+        elif 'COL' in ltype_upper or 'COMP' in ltype_upper:
+            type_key = None
+
+        balance_restored = 0.0
+        cutoff_date = date_cls(2026, 11, 26)
+        within_cutoff = bool(leave.start_date and leave.start_date >= cutoff_date)
+
+        if mongo_client and type_key and within_cutoff:
+            try:
+                global_db = mongo_client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                bal_coll = global_db['employees_leave_balance']
+                emp_id_str = str(leave.employee_id).strip()
+                bal_doc = bal_coll.find_one({'employee_id': emp_id_str})
+                if bal_doc:
+                    lb = bal_doc.get('leave_balances', {})
+                    current_val = float(lb.get(type_key, lb.get(type_key.lower(), 0.0)))
+                    new_val = round(current_val + float(leave_days), 2)
+                    lb[type_key] = new_val
+                    if type_key == 'NH':
+                        lb['PH'] = new_val
+                    el_v = float(lb.get('EL', 0.0))
+                    nh_v = float(lb.get('NH', lb.get('PH', 0.0)))
+                    sl_v = float(lb.get('SL', 0.0))
+                    lb['total_available'] = round(el_v + nh_v + sl_v, 2)
+                    bal_coll.update_one({'_id': bal_doc['_id']}, {'$set': {'leave_balances': lb, 'updated_at': datetime.now()}})
+                    balance_restored = float(leave_days)
+            except Exception as bal_e:
+                print("Error restoring leave balance on revert:", bal_e)
+
+        # 3. Update LeaveRequest status & remarks
+        dept_key = getattr(leave, 'department_id', '') or getattr(leave, 'department', '')
+        if mode == 'Pending':
+            next_status = _resolve_next_leave_status(str(leave.employee_id).strip(), dept_key) or 'Pending HOD'
+            if getattr(leave, 'incharge_action', None) == 'Approved' and next_status == 'Pending Incharge':
+                next_status = 'Pending HOD'
+            leave.status = next_status
+            leave.hod_id = ''
+            leave.hod_name = ''
+            leave.hod_action = ''
+            leave.hod_remarks = ''
+            leave.hod_date = None
+            leave.avp_id = ''
+            leave.avp_name = ''
+            leave.avp_action = ''
+            leave.avp_remarks = ''
+            leave.avp_date = None
+        else:
+            leave.status = 'Cancelled'
+
+        revert_note = f"[Reverted by Admin {admin_name} on {now_dt.strftime('%Y-%m-%d %H:%M')}: {reason}]"
+        if mode == 'Cancelled':
+            existing_remarks = (getattr(leave, 'hod_remarks', None) or '').strip()
+            leave.hod_remarks = f"{existing_remarks} | {revert_note}" if existing_remarks else revert_note
+        leave.reviewed_by_name = admin_name
+        leave.save()
+
+        # 4. Audit log
+        if mongo_client:
+            try:
+                global_db = mongo_client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                global_db['hr_revert_audit_logs'].insert_one({
+                    "type": "leave",
+                    "request_id": str(leave.id),
+                    "employee_id": str(leave.employee_id),
+                    "employee_name": leave.employee_name or str(leave.employee_id),
+                    "leave_type": leave.leave_type,
+                    "start_date": str(leave.start_date),
+                    "end_date": str(leave.end_date),
+                    "previous_status": "Approved",
+                    "new_status": leave.status,
+                    "reason": reason,
+                    "roster_shifts_removed": roster_removed,
+                    "balance_restored_days": balance_restored,
+                    "reverted_by_id": admin_id,
+                    "reverted_by_name": admin_name,
+                    "reverted_at": datetime.now(),
+                })
+            except Exception as audit_e:
+                print("Revert audit log warning:", audit_e)
+
+        # 5. Notify Employee
+        try:
+            from employees.views.mobile_app.notifications import get_notifications_collection, send_expo_push_notification
+            col = get_notifications_collection()
+            now_local = datetime.now()
+            start_str = leave.start_date.strftime('%d %b %Y') if hasattr(leave.start_date, 'strftime') else str(leave.start_date)
+            end_str = leave.end_date.strftime('%d %b %Y') if hasattr(leave.end_date, 'strftime') else str(leave.end_date)
+            notif_title = "Leave Approval Reverted ⚠️"
+            notif_msg = (
+                f"Your approved {leave.leave_type} ({start_str} to {end_str}) has been reverted to '{leave.status}' "
+                f"by Admin {admin_name}. Reason: {reason}"
+            )
+            col.insert_one({
+                "employee_id": str(leave.employee_id),
+                "title": notif_title,
+                "message": notif_msg,
+                "category": "leave",
+                "is_read": False,
+                "action_url": "",
+                "created_at": now_local.strftime('%Y-%m-%d %H:%M:%S'),
+                "created_at_ts": now_local.timestamp(),
+            })
+            send_expo_push_notification(leave.employee_id, notif_title, notif_msg, {"category": "leave", "leave_id": leave.id})
+        except Exception as notif_e:
+            print("Revert leave notification warning:", notif_e)
+
+        return Response({
+            "message": f"Approved leave reverted to '{leave.status}'.",
+            "id": leave.id,
+            "status": leave.status,
+            "roster_shifts_removed": roster_removed,
+            "roster_shifts_restored": roster_restored,
+            "balance_restored_days": balance_restored,
+        }, status=200)
+    except LeaveRequest.DoesNotExist:
+        return Response({"error": "Leave request not found."}, status=404)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return Response({"error": str(e)}, status=500)

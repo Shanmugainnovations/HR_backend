@@ -63,6 +63,13 @@ PAGE_MAPPING = {
     '/_b_a_c_k_e_n_d/HRA/leaves/sync-balances/': 'HR-P-LEV-CFG',
     '/_b_a_c_k_e_n_d/HRA/leave-types/.*': 'HR-P-LEV-CFG',
     '/_b_a_c_k_e_n_d/HRA/leave-types/': 'HR-P-LEV-CFG',
+    '/_b_a_c_k_e_n_d/HRA/leaves/approved-for-revert/.*': 'HR-P-LEV-CFG',
+    '/_b_a_c_k_e_n_d/HRA/leaves/approved-for-revert/': 'HR-P-LEV-CFG',
+    '/_b_a_c_k_e_n_d/HRA/leaves/.*/revert/.*': 'HR-P-LEV-CFG',
+    '/_b_a_c_k_e_n_d/HRA/permissions/approved-for-revert/.*': 'HR-P-LEV-CFG',
+    '/_b_a_c_k_e_n_d/HRA/permissions/approved-for-revert/': 'HR-P-LEV-CFG',
+    '/_b_a_c_k_e_n_d/HRA/permissions/revert/.*': 'HR-P-LEV-CFG',
+    '/_b_a_c_k_e_n_d/HRA/permissions/revert/': 'HR-P-LEV-CFG',
 
     # =============================================================
     # 5. 1-HOUR PERMISSION REQUESTS

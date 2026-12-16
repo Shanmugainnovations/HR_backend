@@ -13,10 +13,12 @@ from employees.decorators import token_required
 from .notifications import create_in_app_notification, send_expo_push_notification, notify_pending_approvers
 
 
-def resolve_perm_department(r_doc, reg_map=None, dept_map=None):
-    raw = r_doc.get('department') or r_doc.get('department_code')
+def resolve_perm_department(r_doc, reg_map=None, dept_map=None, prof_dept_map=None):
+    eid = str(r_doc.get('employee_id', '')).strip()
+    prof_dept = prof_dept_map.get(eid) if prof_dept_map else ''
+    raw = prof_dept or r_doc.get('department') or r_doc.get('department_code')
     if (not raw or str(raw).strip() == '') and reg_map:
-        raw = reg_map.get(str(r_doc.get('employee_id', '')).strip(), '')
+        raw = reg_map.get(eid, '')
     
     if not raw:
         return "General"
@@ -493,6 +495,19 @@ def get_pending_permission_requests(request):
         }
 
         dept_map, _, _ = get_cached_reference_maps()
+        prof_dept_map = {}
+        if emp_ids:
+            try:
+                for p in db['backend_diagnostics_profile'].find(
+                    {'employeeId': {'$in': emp_ids}},
+                    {'employeeId': 1, 'department': 1}
+                ):
+                    eid = str(p.get('employeeId', '')).strip()
+                    pdept = str(p.get('department') or '').strip()
+                    if eid and pdept:
+                        prof_dept_map[eid] = pdept
+            except Exception:
+                pass
 
         pending_list = []
         for r in cursor:
@@ -501,7 +516,7 @@ def get_pending_permission_requests(request):
                 "request_id": r.get('request_id') or str(r.get('_id')),
                 "employee_id": r.get('employee_id'),
                 "employee_name": r.get('employee_name'),
-                "department": resolve_perm_department(r, reg_map, dept_map),
+                "department": resolve_perm_department(r, reg_map, dept_map, prof_dept_map),
                 "department_code": r.get('department_code') or r.get('department'),
                 "date": r.get('date'),
                 "month": r.get('month'),
@@ -813,3 +828,216 @@ def reroute_pending_permissions_for_departments(dept_keys_raw):
     except Exception as e:
         print("reroute_pending_permissions_for_departments warning:", e)
         return 0
+
+
+@api_view(['GET'])
+@permission_classes([HasRoleAndDataPermission])
+def approved_permissions_for_revert(request):
+    """
+    Admin-only endpoint: lists Approved 1-hour permission requests with optional filters
+    (search, department, month, date) for reverting.
+    """
+    try:
+        import re
+        from employees.views.common.utils import get_request_user_approval_context, resolve_department_filter
+
+        ctx = get_request_user_approval_context(request)
+        if not ctx.get('is_admin'):
+            return Response({"error": "Only Admin can access approved permission revert list."}, status=status.HTTP_403_FORBIDDEN)
+
+        search = str(request.GET.get('search') or '').strip()
+        department = str(request.GET.get('department') or '').strip()
+        month = str(request.GET.get('month') or '').strip()
+        date_filter = str(request.GET.get('date') or '').strip()
+
+        db = get_diagnostics_db()
+        requests_col = db['employees_permission_requests']
+
+        query = {"status": "Approved"}
+        if month:
+            query["date"] = {"$regex": f"^{re.escape(month)}"}
+        if date_filter:
+            query["date"] = date_filter
+        if search:
+            rx = {"$regex": re.escape(search), "$options": "i"}
+            query["$or"] = [{"employee_id": rx}, {"employee_name": rx}]
+
+        docs = list(requests_col.find(query).sort([("date", -1), ("reviewed_on", -1)]).limit(300))
+
+        if department and department != 'All':
+            dept_ctx = resolve_department_filter(department)
+            is_match = dept_ctx['is_match']
+            matching_emp_ids = dept_ctx.get('matching_employee_ids') or set()
+            docs = [
+                d for d in docs
+                if (matching_emp_ids and str(d.get('employee_id', '')).strip() in matching_emp_ids)
+                or is_match(d.get('department', ''))
+                or is_match(d.get('department_code', ''))
+            ]
+
+        result = []
+        for d in docs:
+            item = dict(d)
+            item['id'] = str(d.get('_id', ''))
+            item['request_id'] = str(d.get('request_id') or d.get('_id', ''))
+            item.pop('_id', None)
+            result.append(item)
+
+        return Response(result, status=status.HTTP_200_OK)
+    except Exception as e:
+        print("Error fetching approved permissions for revert:", e)
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(['POST'])
+@permission_classes([HasRoleAndDataPermission])
+def revert_approved_permission(request):
+    """
+    Admin-only endpoint: reverts an Approved 1-hour permission request and rolls back:
+    1. Deletes synced waiver in Global.backend_diagnostics_permissions
+    2. Updates status -> Cancelled (default) or Pending (re-opened)
+    3. Writes audit log to Global.hr_revert_audit_logs and notifies the employee.
+    """
+    try:
+        from employees.views.common.utils import get_request_user_approval_context, get_department_hr_approvers
+
+        ctx = get_request_user_approval_context(request)
+        if not ctx.get('is_admin'):
+            return Response({"error": "Only Admin can revert approved permissions."}, status=status.HTTP_403_FORBIDDEN)
+
+        data = request.data
+        request_id = str(data.get('request_id') or data.get('id') or '').strip()
+        reason = str(data.get('reason') or '').strip()
+        mode = str(data.get('target_status') or 'Cancelled').strip()
+
+        if not request_id:
+            return Response({"error": "request_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if not reason:
+            return Response({"error": "Revert reason is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if mode not in ('Cancelled', 'Pending'):
+            return Response({"error": "target_status must be 'Cancelled' or 'Pending'."}, status=status.HTTP_400_BAD_REQUEST)
+
+        db = get_diagnostics_db()
+        requests_col = db['employees_permission_requests']
+        approved_col = db['backend_diagnostics_permissions']
+
+        perm_req = requests_col.find_one({"$or": [{"_id": request_id}, {"request_id": request_id}]})
+        if not perm_req:
+            return Response({"error": "Permission request not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if perm_req.get('status') != 'Approved':
+            return Response(
+                {"error": f"Only Approved permissions can be reverted (current status: {perm_req.get('status')})."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        reg_user = ctx.get('user')
+        admin_name = str(
+            data.get('reviewer_name')
+            or (getattr(reg_user, 'name', None) if reg_user else None)
+            or 'Admin'
+        ).strip()
+        admin_id = str(ctx.get('employee_id') or '').strip()
+        now_dt = datetime.utcnow()
+        now_str = now_dt.strftime('%Y-%m-%d %H:%M:%S')
+
+        emp_id = str(perm_req.get('employee_id') or '').strip()
+        date_str = str(perm_req.get('date') or '').strip()
+        session_str = perm_req.get('session', 'Morning')
+
+        # 1. Remove payroll shortfall waiver from backend_diagnostics_permissions
+        waiver_del = approved_col.delete_many({
+            "$or": [
+                {"requestId": str(perm_req['_id'])},
+                {"employeeId": emp_id, "date": date_str},
+            ]
+        })
+
+        # 2. Compute new status
+        if mode == 'Pending':
+            dept_key = perm_req.get('department_code') or perm_req.get('department') or ''
+            approvers = get_department_hr_approvers(dept_key) if dept_key else {'has_incharge': False, 'has_hod': False}
+            if perm_req.get('incharge_action') == 'Approved':
+                new_status = 'Pending HOD' if approvers.get('has_hod') else 'Pending AVP'
+            elif approvers.get('has_incharge'):
+                new_status = 'Pending Incharge'
+            elif approvers.get('has_hod'):
+                new_status = 'Pending HOD'
+            else:
+                new_status = 'Pending AVP'
+        else:
+            new_status = 'Cancelled'
+
+        revert_note = f"[Reverted by Admin {admin_name} on {now_str}: {reason}]"
+        existing_remarks = str(perm_req.get('admin_remarks') or '').strip()
+        combined_remarks = f"{existing_remarks} | {revert_note}" if existing_remarks else revert_note
+
+        update_fields = {
+            "status": new_status,
+            "admin_remarks": combined_remarks,
+            "reviewed_by": admin_name,
+            "reviewed_on": now_str,
+            "reverted_by": admin_name,
+            "reverted_by_id": admin_id,
+            "revert_reason": reason,
+            "reverted_at": now_str,
+        }
+        if mode == 'Pending':
+            update_fields.update({
+                "hod_id": "",
+                "hod_name": "",
+                "hod_action": None,
+                "hod_remarks": "",
+                "hod_date": "",
+                "avp_id": "",
+                "avp_name": "",
+                "avp_action": None,
+                "avp_remarks": "",
+                "avp_date": "",
+            })
+
+        requests_col.update_one({"_id": perm_req['_id']}, {"$set": update_fields})
+
+        # 3. Audit log
+        try:
+            db['hr_revert_audit_logs'].insert_one({
+                "type": "permission",
+                "request_id": str(perm_req['_id']),
+                "employee_id": emp_id,
+                "employee_name": perm_req.get('employee_name', emp_id),
+                "date": date_str,
+                "session": session_str,
+                "previous_status": "Approved",
+                "new_status": new_status,
+                "reason": reason,
+                "payroll_waivers_removed": waiver_del.deleted_count,
+                "reverted_by_id": admin_id,
+                "reverted_by_name": admin_name,
+                "reverted_at": now_dt,
+            })
+        except Exception as audit_e:
+            print("Revert permission audit log warning:", audit_e)
+
+        # 4. Notify Employee
+        notif_title = "Permission Approval Reverted ⚠️"
+        notif_msg = (
+            f"Your approved 1-hour permission for {date_str} ({session_str}) has been reverted to '{new_status}' "
+            f"by Admin {admin_name}. Reason: {reason}"
+        )
+        create_in_app_notification(
+            employee_id=emp_id,
+            title=notif_title,
+            message=notif_msg,
+            category="permission"
+        )
+        send_expo_push_notification(emp_id, notif_title, notif_msg, {"category": "permission", "request_id": str(perm_req['_id'])})
+
+        return Response({
+            "message": f"Approved 1-hour permission reverted to '{new_status}'.",
+            "request_id": str(perm_req['_id']),
+            "status": new_status,
+            "payroll_waivers_removed": waiver_del.deleted_count,
+        }, status=status.HTTP_200_OK)
+    except Exception as e:
+        print("Error reverting permission request:", e)
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
