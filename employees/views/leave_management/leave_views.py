@@ -54,6 +54,35 @@ def _get_profile_dept_map(emp_ids):
         pass
     return dept_by_emp
 
+
+def _split_leave_days_by_year(start_date, end_date):
+    """
+    Splits a leave's inclusive [start_date, end_date] into {calendar_year: days}.
+    For year 2026, applies the Nov 26, 2026 cutoff (Nov 25 baseline is already in Excel).
+    """
+    from datetime import date as _date
+    if not start_date and not end_date:
+        return {}
+    s_d = start_date.date() if hasattr(start_date, 'date') else start_date
+    e_d = end_date.date() if hasattr(end_date, 'date') else (end_date or s_d)
+    if not s_d:
+        s_d = e_d
+    if e_d < s_d:
+        return {}
+
+    cutoff_2026 = _date(2026, 11, 26)
+    per_year = {}
+    for yr in range(s_d.year, e_d.year + 1):
+        yr_start = _date(yr, 1, 1)
+        if yr == 2026:
+            yr_start = max(yr_start, cutoff_2026)
+        yr_end = _date(yr, 12, 31)
+        eff_s = max(s_d, yr_start)
+        eff_e = min(e_d, yr_end)
+        if eff_e >= eff_s:
+            per_year[yr] = float((eff_e - eff_s).days + 1)
+    return per_year
+
 @api_view(['GET', 'POST'])
 @permission_classes([HasRoleAndDataPermission])
 def leave_type_list_create(request):
@@ -361,7 +390,7 @@ def apply_leave(request):
                 from employees.views.mobile_app.notifications import notify_pending_approvers
                 notify_pending_approvers(
                     initial_status,
-                    dept_id or dept_name,
+                    raw_dept_id or raw_dept or dept_name,
                     employee_id,
                     "New Leave Request 📋",
                     f"{emp_name or employee_id} ({dept_name}) requested {request.data.get('leave_type')} ({start_str} to {end_str}).",
@@ -862,9 +891,7 @@ def update_leave_status(request, leave_id):
                 bal_coll = global_db['employees_leave_balance']
                 
                 emp_id_str = str(leave.employee_id).strip()
-                bal_doc = bal_coll.find_one({'employee_id': emp_id_str})
-                
-                # Calculate days requested
+                # Calculate days requested (split by year below)
                 if leave.start_date and leave.end_date:
                     leave_days = (leave.end_date - leave.start_date).days + 1
                 else:
@@ -873,7 +900,7 @@ def update_leave_status(request, leave_id):
                 ltype_upper = str(leave.leave_type or '').upper().strip()
                 type_key = None
                 if 'NH' in ltype_upper or 'HOLIDAY' in ltype_upper or 'PH' in ltype_upper:
-                    type_key = 'NH'
+                    type_key = 'PH'
                 elif 'SL' in ltype_upper or 'SICK' in ltype_upper:
                     type_key = 'SL'
                 elif 'EL' in ltype_upper or 'EARNED' in ltype_upper:
@@ -883,18 +910,27 @@ def update_leave_status(request, leave_id):
                 elif 'COL' in ltype_upper or 'COMP' in ltype_upper:
                     type_key = None  # Comp-off does not deduct from annual quota
 
-                if bal_doc and type_key:
-                    lb = bal_doc.get('leave_balances', {})
-                    current_val = float(lb.get(type_key, lb.get(type_key.lower(), 0.0)))
-                    new_val = max(0.0, current_val - leave_days)
-                    lb[type_key] = new_val
-                    if type_key == 'NH':
-                        lb['PH'] = new_val
-                    el_v = float(lb.get('EL', 0.0))
-                    nh_v = float(lb.get('NH', lb.get('PH', 0.0)))
-                    sl_v = float(lb.get('SL', 0.0))
-                    lb['total_available'] = round(el_v + nh_v + sl_v, 2)
-                    bal_coll.update_one({'_id': bal_doc['_id']}, {'$set': {'leave_balances': lb, 'updated_at': datetime.now()}})
+                if type_key:
+                    days_by_year = _split_leave_days_by_year(leave.start_date, leave.end_date)
+                    for yr, yr_days in days_by_year.items():
+                        bal_doc = bal_coll.find_one({'employee_id': emp_id_str, 'as_of_year': yr})
+                        if not bal_doc:
+                            bal_doc = provision_employee_leave_balance(emp_id_str, client=client, target_year=yr)
+                        if not bal_doc:
+                            continue
+                        lb = dict(bal_doc.get('leave_balances', {}))
+                        if type_key == 'PH':
+                            current_val = float(lb.get('PH', lb.get('ph', lb.get('NH', lb.get('nh', 0.0)))))
+                            lb.pop('NH', None)
+                        else:
+                            current_val = float(lb.get(type_key, lb.get(type_key.lower(), 0.0)))
+                        new_val = max(0.0, round(current_val - yr_days, 2))
+                        lb[type_key] = new_val
+                        el_v = float(lb.get('EL', 0.0))
+                        ph_v = float(lb.get('PH', lb.get('NH', 0.0)))
+                        sl_v = float(lb.get('SL', 0.0))
+                        lb['total_available'] = round(el_v + ph_v + sl_v, 2)
+                        bal_coll.update_one({'_id': bal_doc['_id']}, {'$set': {'leave_balances': lb, 'updated_at': datetime.now()}})
         except Exception as bal_err:
             print("Error updating leave balance in Mongo:", bal_err)
 
@@ -996,12 +1032,16 @@ def get_leave_balances(request):
         search_query = request.query_params.get('search', '').strip()
         balance_filter = request.query_params.get('balance_filter', 'all')
         export_csv = request.query_params.get('export') == 'csv'
+        try:
+            target_year = int(request.query_params.get('year') or datetime.now().year)
+        except (TypeError, ValueError):
+            target_year = datetime.now().year
 
         from employees.views.common.utils import get_request_user_hod_departments
         is_hod, hod_assigned_depts = get_request_user_hod_departments(request)
 
         # Build mongo query
-        query = {}
+        query = {'as_of_year': target_year}
         if emp_id:
             query['employee_id'] = str(emp_id).strip()
 
@@ -1069,45 +1109,39 @@ def get_leave_balances(request):
             raw_records = [r for r in raw_records if str(r.get('employee_id')).strip() not in inactive_ids]
         raw_records.sort(key=lambda r: (-float(r.get('leave_balances', {}).get('total_available', 0.0)), str(r.get('employee_id', ''))))
 
-        # Fallback: If querying a specific employee and no balance record exists yet, create default entry from Mongo profile
+        # Fallback: If querying a specific employee and no balance record exists yet for target_year, provision it
         if not raw_records and emp_id:
             try:
-                prof_doc = db['backend_diagnostics_profile'].find_one({'employeeId': str(emp_id).strip()})
-                if prof_doc:
-                    default_doc = {
-                        'employee_id': str(emp_id).strip(),
-                        'employee_name': prof_doc.get('employeeName') or f"{prof_doc.get('first_name', '')} {prof_doc.get('last_name', '')}".strip() or str(emp_id),
-                        'department': prof_doc.get('department_name') or prof_doc.get('department') or 'General',
-                        'department_code': prof_doc.get('department') or 'DEPT001',
-                        'designation': prof_doc.get('designation') or 'Staff',
-                        'doj': prof_doc.get('doj') or '2024-01-01',
-                        'leave_balances': {'EL': 12.0, 'NH': 9.0, 'SL': 12.0, 'total_available': 33.0},
-                        'eligible_entitlement': {'EL': 12.0, 'NH': 9.0, 'SL': 12.0, 'total_eligible': 33.0},
-                        'created_at': datetime.now(),
-                        'updated_at': datetime.now()
-                    }
-                    coll.insert_one(default_doc)
-                    raw_records = [default_doc]
+                prov = provision_employee_leave_balance(emp_id, client=client, target_year=target_year)
+                if prov:
+                    raw_records = [prov]
             except Exception as fb_err:
                 print("Error in fallback leave balance creation:", fb_err)
 
-        # Format records and calculate approved leave taken
+        # Format records and calculate approved leave taken strictly within target_year
         records = []
         rec_emp_ids = [str(r.get('employee_id')).strip() for r in raw_records if r.get('employee_id')]
         taken_summary = {}
         if rec_emp_ids:
             try:
                 from datetime import date as _date
-                # Excel baseline is accurate up to 2026-11-25; only count Approved leaves from 2026-11-26 onwards
-                cycle_cutoff_date = _date(2026, 11, 26)
+                # Excel baseline is accurate up to 2026-11-25; only count Approved leaves within target_year
+                yr_start = _date(target_year, 1, 1)
+                if target_year == 2026:
+                    yr_start = max(yr_start, _date(2026, 11, 26))
+                yr_end = _date(target_year, 12, 31)
+
                 approved_reqs = LeaveRequest.objects.filter(employee_id__in=rec_emp_ids, status='Approved')
                 for req in approved_reqs:
                     s_date = req.start_date.date() if hasattr(req.start_date, 'date') else req.start_date
                     e_date = req.end_date.date() if hasattr(req.end_date, 'date') else req.end_date
-                    if e_date and e_date < cycle_cutoff_date:
+                    if not e_date or e_date < yr_start or (s_date and s_date > yr_end):
                         continue
-                    eff_start = max(s_date, cycle_cutoff_date) if s_date else cycle_cutoff_date
-                    days = (e_date - eff_start).days + 1 if (eff_start and e_date) else 1
+                    eff_start = max(s_date, yr_start) if s_date else yr_start
+                    eff_end = min(e_date, yr_end)
+                    if eff_end < eff_start:
+                        continue
+                    days = (eff_end - eff_start).days + 1
                     eid = str(req.employee_id).strip()
                     ltype = str(req.leave_type or '').upper().strip()
                     if 'COL' in ltype or 'COMP' in ltype:
@@ -1120,11 +1154,9 @@ def get_leave_balances(request):
                         tkey = 'SL'
 
                     if eid not in taken_summary:
-                        taken_summary[eid] = {'total_taken': 0.0, 'EL': 0.0, 'NH': 0.0, 'PH': 0.0, 'SL': 0.0}
+                        taken_summary[eid] = {'total_taken': 0.0, 'EL': 0.0, 'PH': 0.0, 'SL': 0.0}
                     taken_summary[eid]['total_taken'] += days
                     taken_summary[eid][tkey] = taken_summary[eid].get(tkey, 0.0) + days
-                    if tkey == 'PH':
-                        taken_summary[eid]['NH'] = taken_summary[eid].get('NH', 0.0) + days
             except Exception as t_err:
                 print("Error computing taken leaves summary:", t_err)
 
@@ -1155,7 +1187,7 @@ def get_leave_balances(request):
                 nh_sheet_taken = float(lb.get('PH', lb.get('ph', lb.get('NH', lb.get('nh', 0.0)))))
                 sl_sheet_taken = float(lb.get('SL', lb.get('sl', 0.0)))
 
-            req_taken = taken_summary.get(eid, {'total_taken': 0.0, 'EL': 0.0, 'NH': 0.0, 'PH': 0.0, 'SL': 0.0})
+            req_taken = taken_summary.get(eid, {'total_taken': 0.0, 'EL': 0.0, 'PH': 0.0, 'SL': 0.0})
 
             el_taken_tot = round(el_sheet_taken + req_taken.get('EL', 0.0), 2)
             nh_taken_tot = round(nh_sheet_taken + req_taken.get('PH', req_taken.get('NH', 0.0)), 2)
@@ -1165,7 +1197,6 @@ def get_leave_balances(request):
             doc['leaves_taken'] = {
                 'total_taken': total_taken_tot,
                 'EL': el_taken_tot,
-                'NH': nh_taken_tot,
                 'PH': nh_taken_tot,
                 'SL': sl_taken_tot
             }
@@ -1177,14 +1208,12 @@ def get_leave_balances(request):
 
             doc['leave_balances'] = {
                 'EL': el_rem,
-                'NH': nh_rem,
                 'PH': nh_rem,
                 'SL': sl_rem,
                 'total_available': tot_rem
             }
             doc['eligible_entitlement'] = {
                 'EL': el_elig,
-                'NH': nh_elig,
                 'PH': nh_elig,
                 'SL': sl_elig,
                 'total_eligible': tot_elig
@@ -1230,8 +1259,8 @@ def get_leave_balances(request):
                 ])
             return response
 
-        # Aggregate summary statistics across active documents in collection
-        pipeline = []
+        # Aggregate summary statistics across active documents in collection for target_year
+        pipeline = [{'$match': {'as_of_year': target_year}}]
         if not include_inactive and inactive_ids:
             pipeline.append({'$match': {'employee_id': {'$nin': list(inactive_ids)}}})
         if is_hod:
@@ -1255,7 +1284,7 @@ def get_leave_balances(request):
                 'count': {'$sum': 1},
                 'total_leaves': {'$sum': '$leave_balances.total_available'},
                 'total_el': {'$sum': '$leave_balances.EL'},
-                'total_nh': {'$sum': '$leave_balances.NH'},
+                'total_nh': {'$sum': {'$ifNull': ['$leave_balances.PH', '$leave_balances.NH']}},
                 'total_sl': {'$sum': '$leave_balances.SL'},
                 'total_eligible': {'$sum': '$eligible_entitlement.total_eligible'},
                 'total_taken': {'$sum': '$leaves_taken.total_taken'}
@@ -1354,14 +1383,18 @@ def get_leave_balances(request):
         return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-def resolve_employee_leave_quota(profile_doc, db=None):
+def resolve_employee_leave_quota(profile_doc, db=None, target_year=None):
     """
     Evaluates active policy rules from 'leave_policy_rules' to determine the best matching quota
     for an employee profile based on department, designation, and isDoctor flag.
-    Returns: (dict(EL, NH, SL, total_eligible), matching_policy_doc)
+    Returns: (dict(EL, PH, SL, total_eligible), matching_policy_doc)
     """
     import os
     from pymongo import MongoClient
+
+    if target_year is None:
+        target_year = datetime.now().year
+    target_year = int(target_year)
 
     if db is None:
         from employees.views.common.utils import get_mongo_client
@@ -1374,7 +1407,7 @@ def resolve_employee_leave_quota(profile_doc, db=None):
     policies_col = db['leave_policy_rules']
     active_policies = list(policies_col.find({'is_active': True}))
 
-    default_quota = {'EL': 12.0, 'NH': 9.0, 'SL': 12.0, 'total_eligible': 33.0}
+    default_quota = {'EL': 12.0, 'PH': 9.0, 'SL': 12.0, 'total_eligible': 33.0}
     if not active_policies:
         return default_quota, None
 
@@ -1421,7 +1454,7 @@ def resolve_employee_leave_quota(profile_doc, db=None):
                 el = float(pol.get('el_quota', 12.0))
                 nh = float(pol.get('nh_quota', 9.0))
                 sl = float(pol.get('sl_quota', 12.0))
-                return {'EL': el, 'NH': nh, 'SL': sl, 'total_eligible': round(el + nh + sl, 2)}, pol
+                return {'EL': el, 'PH': nh, 'SL': sl, 'total_eligible': round(el + nh + sl, 2)}, pol
         return default_quota, None
 
     scored_policies.sort(key=lambda x: x[0], reverse=True)
@@ -1445,7 +1478,7 @@ def resolve_employee_leave_quota(profile_doc, db=None):
                         break
                     except ValueError:
                         pass
-            if doj_dt and doj_dt.year == datetime.now().year:
+            if doj_dt and doj_dt.year == target_year:
                 m = doj_dt.month
                 # Master Excel month-wise prorata quota schedule
                 excel_prorata_map = {
@@ -1467,19 +1500,22 @@ def resolve_employee_leave_quota(profile_doc, db=None):
         except Exception:
             pass
 
-    return {'EL': el, 'NH': nh, 'SL': sl, 'total_eligible': round(el + nh + sl, 2)}, best_policy
+    return {'EL': el, 'PH': nh, 'SL': sl, 'total_eligible': round(el + nh + sl, 2)}, best_policy
 
 
-def provision_employee_leave_balance(emp_id, profile_doc=None, force_recalculate=False, client=None):
+def provision_employee_leave_balance(emp_id, profile_doc=None, force_recalculate=False, client=None, target_year=None):
     """
-    Creates or updates the leave balance record in 'employees_leave_balance' for the given employee.
-    Calculates eligible entitlement from leave policy rules and subtracts approved leave taken.
+    Creates or updates the leave balance record in 'employees_leave_balance' for the given employee and target_year.
+    Calculates eligible entitlement from leave policy rules and subtracts approved leave taken within target_year.
     """
     import os
     from datetime import datetime
     from pymongo import MongoClient
 
     try:
+        if target_year is None:
+            target_year = datetime.now().year
+        target_year = int(target_year)
         if client is None:
             from employees.views.common.utils import get_mongo_client
             client = get_mongo_client()
@@ -1510,16 +1546,20 @@ def provision_employee_leave_balance(emp_id, profile_doc=None, force_recalculate
         desig_obj = db['backend_diagnostics_Designation'].find_one({'$or': [{'Designation_code': raw_desig}, {'designation': raw_desig}]})
         desig_name = desig_obj.get('designation') if desig_obj else raw_desig
 
-        quota, matched_policy = resolve_employee_leave_quota(profile_doc, db=db)
+        quota, matched_policy = resolve_employee_leave_quota(profile_doc, db=db, target_year=target_year)
 
-        # Approved leaves taken calculation
-        taken = {'EL': 0.0, 'NH': 0.0, 'PH': 0.0, 'SL': 0.0, 'total_taken': 0.0}
+        # Approved leaves taken calculation strictly within target_year
+        taken = {'EL': 0.0, 'PH': 0.0, 'SL': 0.0, 'total_taken': 0.0}
         try:
             from employees.models import LeaveRequest
             approved_leaves = LeaveRequest.objects.filter(employee_id=target_id, status='Approved')
             for req in approved_leaves:
-                days = (req.end_date - req.start_date).days + 1 if req.start_date and req.end_date else 1
                 ltype = str(req.leave_type or '').upper().strip()
+                if 'COL' in ltype or 'COMP' in ltype:
+                    continue
+                days = _split_leave_days_by_year(req.start_date, req.end_date).get(target_year, 0.0)
+                if days <= 0:
+                    continue
                 tkey = 'EL'
                 if 'NH' in ltype or 'HOLIDAY' in ltype or 'PH' in ltype:
                     tkey = 'PH'
@@ -1527,8 +1567,6 @@ def provision_employee_leave_balance(emp_id, profile_doc=None, force_recalculate
                     tkey = 'SL'
                 taken['total_taken'] += days
                 taken[tkey] = taken.get(tkey, 0.0) + days
-                if tkey == 'PH':
-                    taken['NH'] = taken.get('NH', 0.0) + days
         except Exception as e:
             print(f"Error calculating taken leaves for {target_id}: {e}")
 
@@ -1540,10 +1578,10 @@ def provision_employee_leave_balance(emp_id, profile_doc=None, force_recalculate
 
         quota_copy = dict(quota)
         quota_copy['PH'] = nh_quota
-        quota_copy['NH'] = nh_quota
+        quota_copy.pop('NH', None)
 
         now = datetime.now()
-        existing = coll.find_one({'employee_id': target_id})
+        existing = coll.find_one({'employee_id': target_id, 'as_of_year': target_year})
 
         if not existing:
             doc_to_save = {
@@ -1556,13 +1594,12 @@ def provision_employee_leave_balance(emp_id, profile_doc=None, force_recalculate
                 'designation_code': raw_desig,
                 'is_doctor': is_doc,
                 'doj': profile_doc.get('doj') or '2024-01-01',
-                'as_of_year': now.year,
+                'as_of_year': target_year,
                 'policy_id': str(matched_policy.get('_id')) if matched_policy else None,
                 'policy_name': matched_policy.get('policy_name') if matched_policy else 'Default Policy',
                 'eligible_entitlement': quota_copy,
                 'leave_balances': {
                     'EL': el_bal,
-                    'NH': nh_bal,
                     'PH': nh_bal,
                     'SL': sl_bal,
                     'total_available': total_avail
@@ -1589,7 +1626,6 @@ def provision_employee_leave_balance(emp_id, profile_doc=None, force_recalculate
                 update_payload['eligible_entitlement'] = quota_copy
                 update_payload['leave_balances'] = {
                     'EL': el_bal,
-                    'NH': nh_bal,
                     'PH': nh_bal,
                     'SL': sl_bal,
                     'total_available': total_avail
@@ -2565,7 +2601,7 @@ def revert_approved_leave(request, leave_id):
         ltype_upper = str(leave.leave_type or '').upper().strip()
         type_key = None
         if 'NH' in ltype_upper or 'HOLIDAY' in ltype_upper or 'PH' in ltype_upper:
-            type_key = 'NH'
+            type_key = 'PH'
         elif 'SL' in ltype_upper or 'SICK' in ltype_upper or 'CL' in ltype_upper or 'CASUAL' in ltype_upper:
             type_key = 'SL'
         elif 'EL' in ltype_upper or 'EARNED' in ltype_upper:
@@ -2574,28 +2610,31 @@ def revert_approved_leave(request, leave_id):
             type_key = None
 
         balance_restored = 0.0
-        cutoff_date = date_cls(2026, 11, 26)
-        within_cutoff = bool(leave.start_date and leave.start_date >= cutoff_date)
+        days_by_year = _split_leave_days_by_year(leave.start_date, leave.end_date)
 
-        if mongo_client and type_key and within_cutoff:
+        if mongo_client and type_key and days_by_year:
             try:
                 global_db = mongo_client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
                 bal_coll = global_db['employees_leave_balance']
                 emp_id_str = str(leave.employee_id).strip()
-                bal_doc = bal_coll.find_one({'employee_id': emp_id_str})
-                if bal_doc:
-                    lb = bal_doc.get('leave_balances', {})
-                    current_val = float(lb.get(type_key, lb.get(type_key.lower(), 0.0)))
-                    new_val = round(current_val + float(leave_days), 2)
+                for yr, yr_days in days_by_year.items():
+                    bal_doc = bal_coll.find_one({'employee_id': emp_id_str, 'as_of_year': yr})
+                    if not bal_doc:
+                        continue
+                    lb = dict(bal_doc.get('leave_balances', {}))
+                    if type_key == 'PH':
+                        current_val = float(lb.get('PH', lb.get('ph', lb.get('NH', lb.get('nh', 0.0)))))
+                        lb.pop('NH', None)
+                    else:
+                        current_val = float(lb.get(type_key, lb.get(type_key.lower(), 0.0)))
+                    new_val = round(current_val + float(yr_days), 2)
                     lb[type_key] = new_val
-                    if type_key == 'NH':
-                        lb['PH'] = new_val
                     el_v = float(lb.get('EL', 0.0))
-                    nh_v = float(lb.get('NH', lb.get('PH', 0.0)))
+                    ph_v = float(lb.get('PH', lb.get('NH', 0.0)))
                     sl_v = float(lb.get('SL', 0.0))
-                    lb['total_available'] = round(el_v + nh_v + sl_v, 2)
+                    lb['total_available'] = round(el_v + ph_v + sl_v, 2)
                     bal_coll.update_one({'_id': bal_doc['_id']}, {'$set': {'leave_balances': lb, 'updated_at': datetime.now()}})
-                    balance_restored = float(leave_days)
+                    balance_restored += float(yr_days)
             except Exception as bal_e:
                 print("Error restoring leave balance on revert:", bal_e)
 
