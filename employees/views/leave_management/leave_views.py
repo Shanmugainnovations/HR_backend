@@ -139,6 +139,8 @@ def _resolve_next_leave_status(employee_id, dept_key, ctx=None, request=None):
         get_request_user_approval_context,
         get_profile_hr_role_and_depts,
         get_department_hr_approvers,
+        get_mongo_client,
+        _extract_all_roles_from_profile,
     )
     if ctx is None and request is not None:
         ctx = get_request_user_approval_context(request)
@@ -148,6 +150,19 @@ def _resolve_next_leave_status(employee_id, dept_key, ctx=None, request=None):
 
     prof_info = get_profile_hr_role_and_depts(employee_id)
     applicant_role = ((prof_info.get('role') if prof_info else '') or '').strip().upper()
+    all_roles = set()
+    try:
+        mclient = get_mongo_client()
+        if mclient:
+            mdb = mclient[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+            pdoc = mdb['backend_diagnostics_profile'].find_one(
+                {'$or': [{'employeeId': str(employee_id).strip()}, {'employee_id': str(employee_id).strip()}]},
+                {'_id': 0, 'primaryRole': 1, 'additionalRoles': 1}
+            )
+            all_roles = _extract_all_roles_from_profile(pdoc)
+    except Exception:
+        pass
+
     if not applicant_role:
         try:
             reg = Register.objects.filter(employee_id=str(employee_id).strip()).first()
@@ -167,25 +182,30 @@ def _resolve_next_leave_status(employee_id, dept_key, ctx=None, request=None):
     else:
         requester_role = applicant_role
 
-    approvers_info = get_department_hr_approvers(dept_key) if dept_key else {'has_incharge': False, 'has_hod': False}
-    has_incharge = approvers_info['has_incharge']
-    has_hod = approvers_info['has_hod']
+    approvers_info = get_department_hr_approvers(dept_key) if dept_key else {'has_incharge': False, 'has_hod': False, 'has_avp': False}
+    has_incharge = approvers_info.get('has_incharge', False)
+    has_hod = approvers_info.get('has_hod', False)
+    has_avp = approvers_info.get('has_avp', False)
 
-    is_applicant_avp = requester_role in {'HR-R-AVP', 'AVP'} or (is_self_request and ctx.get('is_avp'))
-    is_applicant_hod = requester_role in {'HR-R-HOD', 'HOD'} or (is_self_request and ctx.get('is_hod'))
-    is_applicant_inc = requester_role in {'HR-R-INC', 'INCHARGE', 'INC'} or (is_self_request and ctx.get('is_incharge'))
+    is_applicant_avp = ('HR-R-AVP' in all_roles) or requester_role in {'HR-R-AVP', 'AVP'} or (is_self_request and ctx.get('is_avp'))
+    is_applicant_hod = ('HR-R-HOD' in all_roles) or requester_role in {'HR-R-HOD', 'HOD'} or (is_self_request and ctx.get('is_hod'))
+    is_applicant_inc = ('HR-R-INC' in all_roles) or requester_role in {'HR-R-INC', 'INCHARGE', 'INC'} or (is_self_request and ctx.get('is_incharge'))
 
     if is_applicant_avp:
         return 'Pending Admin'
     if is_applicant_hod:
-        return 'Pending AVP'
+        return 'Pending AVP' if has_avp else 'Pending Admin'
     if is_applicant_inc:
-        return 'Pending HOD' if has_hod else 'Pending AVP'
+        if has_hod:
+            return 'Pending HOD'
+        return 'Pending AVP' if has_avp else 'Pending Admin'
     if has_incharge:
         return 'Pending Incharge'
     if has_hod:
         return 'Pending HOD'
-    return 'Pending AVP'
+    if has_avp:
+        return 'Pending AVP'
+    return 'Pending Admin'
 
 
 def _fmt_ist_dt(dt_val):
@@ -348,6 +368,84 @@ def apply_leave(request):
                             return Response({"error": f"Cannot apply for leave more than {max_past} days in the past (requested date was {days_diff} days ago)."}, status=400)
         except Exception as date_val_err:
             print("Date policy validation notice:", date_val_err)
+
+        # Validate available leave balance per year (blocks applying above available balance)
+        req_ltype_raw = str(request.data.get('leave_type') or '').upper().strip()
+        bal_type_key = None
+        if 'COL' in req_ltype_raw or 'COMP' in req_ltype_raw or 'LOP' in req_ltype_raw or 'UNPAID' in req_ltype_raw:
+            bal_type_key = None
+        elif 'NH' in req_ltype_raw or 'HOLIDAY' in req_ltype_raw or 'PH' in req_ltype_raw:
+            bal_type_key = 'PH'
+        elif 'SL' in req_ltype_raw or 'SICK' in req_ltype_raw or 'CL' in req_ltype_raw or 'CASUAL' in req_ltype_raw:
+            bal_type_key = 'SL'
+        elif 'EL' in req_ltype_raw or 'EARNED' in req_ltype_raw:
+            bal_type_key = 'EL'
+
+        if bal_type_key and start_str:
+            from datetime import datetime as _dt, date as _date
+            def _to_d(val):
+                if isinstance(val, _dt):
+                    return val.date()
+                if isinstance(val, _date):
+                    return val
+                return _dt.strptime(str(val)[:10], '%Y-%m-%d').date()
+
+            try:
+                s_d = _to_d(start_str)
+                e_d = _to_d(end_str) if end_str else s_d
+            except Exception:
+                return Response({"error": "Invalid start_date or end_date format."}, status=400)
+
+            if e_d < s_d:
+                return Response({"error": "End date cannot be before start date."}, status=400)
+
+            req_days_by_year = _split_leave_days_by_year(s_d, e_d)
+            if req_days_by_year:
+                from employees.views.common.utils import get_mongo_client
+                emp_id_str = str(employee_id).strip()
+                bal_client = get_mongo_client()
+                if bal_client:
+                    global_db = bal_client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
+                    bal_coll = global_db['employees_leave_balance']
+
+                    pending_statuses = [
+                        'Pending', 'Pending Handover', 'Pending Incharge',
+                        'Pending HOD', 'Pending AVP', 'Pending Admin'
+                    ]
+                    existing_pending = list(LeaveRequest.objects.filter(
+                        employee_id=emp_id_str,
+                        status__in=pending_statuses,
+                    ))
+
+                    for yr, req_yr_days in req_days_by_year.items():
+                        bal_doc = bal_coll.find_one({'employee_id': emp_id_str, 'as_of_year': yr})
+                        if not bal_doc:
+                            bal_doc = provision_employee_leave_balance(emp_id_str, client=bal_client, target_year=yr)
+                        lb = (bal_doc or {}).get('leave_balances', {})
+                        if bal_type_key == 'PH':
+                            avail = float(lb.get('PH', lb.get('ph', lb.get('NH', lb.get('nh', 0.0)))))
+                        else:
+                            avail = float(lb.get(bal_type_key, lb.get(bal_type_key.lower(), 0.0)))
+
+                        pending_yr_days = 0.0
+                        for pr in existing_pending:
+                            plt = str(pr.leave_type or '').upper().strip()
+                            if 'COL' in plt or 'COMP' in plt or 'LOP' in plt or 'UNPAID' in plt:
+                                continue
+                            pkey = 'PH' if ('NH' in plt or 'HOLIDAY' in plt or 'PH' in plt) else (
+                                'SL' if ('SL' in plt or 'SICK' in plt or 'CL' in plt or 'CASUAL' in plt) else (
+                                    'EL' if ('EL' in plt or 'EARNED' in plt) else None
+                                )
+                            )
+                            if pkey == bal_type_key:
+                                pending_yr_days += _split_leave_days_by_year(pr.start_date, pr.end_date).get(yr, 0.0)
+
+                        effective_avail = max(0.0, round(avail - pending_yr_days, 2))
+                        if req_yr_days > effective_avail:
+                            pending_note = f" (including {pending_yr_days:g} pending)" if pending_yr_days > 0 else ""
+                            return Response({
+                                "error": f"Insufficient {bal_type_key} balance for {yr}. Available: {effective_avail:g} day(s){pending_note}, Requested: {req_yr_days:g} day(s)."
+                            }, status=400)
 
         leave_obj = LeaveRequest.objects.create(
             employee_id=employee_id,
@@ -615,6 +713,7 @@ def pending_leaves(request):
                 str(l.employee_id).strip() in avp_emp_ids
                 or (l.status or '') == 'Pending Admin'
             )
+            item['is_admin_direct'] = ((l.status or '') == 'Pending Admin')
             data.append(item)
         return Response(data, status=200)
     except Exception as e:
@@ -739,6 +838,10 @@ def update_leave_status(request, leave_id):
         now_dt = timezone.now()
 
         ctx = get_request_user_approval_context(request)
+        caller_id = str(ctx.get('employee_id') or '').strip()
+        if caller_id and caller_id == str(leave.employee_id).strip():
+            return Response({"error": "You cannot approve or reject your own leave request."}, status=403)
+
         is_incharge = ctx['is_incharge'] or (reviewer_role in {'HR-R-INC', 'INCHARGE', 'INC'})
         is_hod = (ctx['is_hod'] or (reviewer_role in {'HR-R-HOD', 'HOD'})) and not ctx['is_avp']
         is_avp = ctx['is_avp'] or (reviewer_role in {'HR-R-AVP', 'AVP'})
@@ -757,14 +860,17 @@ def update_leave_status(request, leave_id):
             if status_val == 'Approved':
                 from employees.views.common.utils import get_department_hr_approvers
                 req_dept = getattr(leave, 'department_id', '') or getattr(leave, 'department', '')
-                has_hod = get_department_hr_approvers(req_dept)['has_hod'] if req_dept else False
+                approvers = get_department_hr_approvers(req_dept) if req_dept else {'has_hod': False, 'has_avp': False}
 
-                if has_hod:
+                if approvers.get('has_hod'):
                     leave.status = 'Pending HOD'
                     action_msg = f"Leave recommended by Incharge {reviewer_name} and forwarded to HOD."
-                else:
+                elif approvers.get('has_avp'):
                     leave.status = 'Pending AVP'
                     action_msg = f"Leave recommended by Incharge {reviewer_name} and forwarded to AVP."
+                else:
+                    leave.status = 'Pending Admin'
+                    action_msg = f"Leave recommended by Incharge {reviewer_name} and forwarded to Admin."
             else:
                 leave.status = 'Rejected'
                 action_msg = f"Leave rejected by Incharge {reviewer_name}."
@@ -2167,6 +2273,7 @@ def handover_requests(request):
                 str(l.employee_id).strip() in avp_emp_ids
                 or (l.status or '') == 'Pending Admin'
             )
+            item['is_admin_direct'] = ((l.status or '') == 'Pending Admin')
             data.append(item)
         return Response(data, status=200)
     except Exception as e:
@@ -2382,7 +2489,7 @@ def reroute_pending_leaves_for_departments(dept_keys_raw):
         matching_emp_ids = dept_ctx['matching_employee_ids'] or set()
 
         candidates = list(LeaveRequest.objects.filter(
-            status__in=['Pending', 'Pending AVP', 'Pending HOD', 'Pending Incharge']
+            status__in=['Pending', 'Pending Admin', 'Pending AVP', 'Pending HOD', 'Pending Incharge']
         ))
 
         updated_count = 0
@@ -2404,7 +2511,12 @@ def reroute_pending_leaves_for_departments(dept_keys_raw):
             # Never downgrade an Incharge-recommended leave back to Pending Incharge
             if getattr(l, 'incharge_action', None) == 'Approved' and target_status == 'Pending Incharge':
                 approvers = get_department_hr_approvers(dept_key) if dept_key else {}
-                target_status = 'Pending HOD' if approvers.get('has_hod') else 'Pending AVP'
+                if approvers.get('has_hod'):
+                    target_status = 'Pending HOD'
+                elif approvers.get('has_avp'):
+                    target_status = 'Pending AVP'
+                else:
+                    target_status = 'Pending Admin'
 
             if target_status and target_status != l.status:
                 l.status = target_status

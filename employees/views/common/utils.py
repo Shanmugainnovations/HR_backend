@@ -372,6 +372,23 @@ def get_active_user_employee_ids():
     return active_ids
 
 
+def _extract_all_roles_from_profile(prof):
+    """Returns a set of all uppercase role codes (primaryRole + additionalRoles) on a profile."""
+    if not prof:
+        return set()
+    roles = set()
+    if prof.get('primaryRole'):
+        roles.add(str(prof.get('primaryRole')).strip().upper())
+    add_r = prof.get('additionalRoles')
+    if isinstance(add_r, list):
+        for r in add_r:
+            if r:
+                roles.add(str(r).strip().upper())
+    elif add_r:
+        roles.add(str(add_r).strip().upper())
+    return roles
+
+
 def _extract_hr_role_from_profile(prof):
     """Extracts the highest-precedence HR role code from a Global.backend_diagnostics_profile doc."""
     if not prof:
@@ -453,12 +470,12 @@ def get_department_hr_approvers(dept_key, db=None):
     directly from Global.backend_diagnostics_profile.
     """
     if not dept_key:
-        return {'has_incharge': False, 'has_hod': False, 'incharges': [], 'hods': []}
+        return {'has_incharge': False, 'has_hod': False, 'has_avp': False, 'incharges': [], 'hods': [], 'avps': []}
 
     if db is None:
         client = get_mongo_client()
         if not client:
-            return {'has_incharge': False, 'has_hod': False, 'incharges': [], 'hods': []}
+            return {'has_incharge': False, 'has_hod': False, 'has_avp': False, 'incharges': [], 'hods': [], 'avps': []}
         db = client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
 
     resolved_info = resolve_department_filter(dept_key)
@@ -466,37 +483,46 @@ def get_department_hr_approvers(dept_key, db=None):
 
     approver_docs = list(db['backend_diagnostics_profile'].find({
         '$or': [
-            {'primaryRole': {'$in': ['HR-R-INC', 'HR-R-HOD']}},
-            {'additionalRoles': {'$in': ['HR-R-INC', 'HR-R-HOD']}}
+            {'primaryRole': {'$in': ['HR-R-INC', 'HR-R-HOD', 'HR-R-AVP']}},
+            {'additionalRoles': {'$in': ['HR-R-INC', 'HR-R-HOD', 'HR-R-AVP']}}
         ]
     }, {'_id': 0, 'employeeId': 1, 'employeeName': 1, 'primaryRole': 1, 'additionalRoles': 1,
         'department': 1, 'assigned_departments': 1, 'is_active': 1, 'status': 1}))
 
     incharges = []
     hods = []
+    avps = []
     for prof in approver_docs:
         if not _is_profile_active(prof):
             continue
+        all_roles = _extract_all_roles_from_profile(prof)
         hr_role = _extract_hr_role_from_profile(prof)
-        if hr_role not in ('HR-R-INC', 'HR-R-HOD'):
-            continue
 
         raw_assigned = str(prof.get('assigned_departments') or '').strip()
         raw_home = str(prof.get('department') or '').strip()
         dept_source = raw_assigned if raw_assigned and raw_assigned.lower() not in ['none', 'unassigned'] else raw_home
+
+        if 'HR-R-AVP' in all_roles:
+            # AVP may be assigned to specific depts or oversee all depts if assigned_departments is empty
+            if not raw_assigned or raw_assigned.lower() in ['none', 'unassigned', 'all'] or is_dept_match(dept_source) or is_dept_match(raw_home):
+                avps.append(prof)
+
         if not (is_dept_match(dept_source) or is_dept_match(raw_home)):
             continue
 
-        if hr_role == 'HR-R-INC':
-            incharges.append(prof)
-        elif hr_role == 'HR-R-HOD':
+        # Check explicit HR-R-HOD / HR-R-INC in all_roles so an Admin who is also HR HOD (e.g. 60401) is still detected
+        if 'HR-R-HOD' in all_roles or hr_role == 'HR-R-HOD':
             hods.append(prof)
+        elif 'HR-R-INC' in all_roles or hr_role == 'HR-R-INC':
+            incharges.append(prof)
 
     return {
         'has_incharge': len(incharges) > 0,
         'has_hod': len(hods) > 0,
+        'has_avp': len(avps) > 0,
         'incharges': incharges,
-        'hods': hods
+        'hods': hods,
+        'avps': avps,
     }
 
 

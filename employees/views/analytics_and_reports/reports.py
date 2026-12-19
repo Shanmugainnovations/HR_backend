@@ -169,6 +169,82 @@ def roster_attendance_report(request):
         sch_date = sch['date'].date() if isinstance(sch.get('date'), datetime) else sch.get('date')
         schedule_map[(str(sch['employee_id']), sch_date)] = all_shifts.get(sch.get('shift_id'))
 
+    # 3B. Batch-fetch Approved Leaves & 1-Hour Permissions for [start_date, end_date]
+    emp_ids_list = list(employees_data.keys())
+    approved_leave_map = {}  # {(emp_id, date): canonical_leave_code}
+    if emp_ids_list:
+        try:
+            def _norm_leave_code(raw_lt):
+                u = str(raw_lt or '').upper().strip()
+                if 'COL' in u or 'COMP' in u:
+                    return 'COL'
+                if 'NH' in u or 'HOLIDAY' in u or 'PH' in u:
+                    return 'PH'
+                if 'EL' in u or 'EARNED' in u:
+                    return 'EL'
+                if 'SL' in u or 'SICK' in u:
+                    return 'SL'
+                if 'CL' in u or 'CASUAL' in u:
+                    return 'CL'
+                if 'ML' in u or 'MATERNITY' in u:
+                    return 'ML'
+                if 'PL' in u or 'PATERNITY' in u:
+                    return 'PL'
+                if 'OD' in u or 'DUTY' in u:
+                    return 'OD'
+                return u or 'LEAVE'
+
+            leave_docs = list(db['employees_leaverequest'].find(
+                {
+                    'status': 'Approved',
+                    'employee_id': {'$in': emp_ids_list},
+                    'end_date': {'$gte': start_dt_sch},
+                    'start_date': {'$lte': end_dt_sch},
+                },
+                {'_id': 0, 'employee_id': 1, 'leave_type': 1, 'start_date': 1, 'end_date': 1}
+            ))
+            for lv in leave_docs:
+                eid_l = str(lv.get('employee_id') or '').strip()
+                sd = lv['start_date'].date() if isinstance(lv.get('start_date'), datetime) else lv.get('start_date')
+                ed = lv['end_date'].date() if isinstance(lv.get('end_date'), datetime) else (lv.get('end_date') or sd)
+                if not eid_l or not sd or not ed:
+                    continue
+                code = _norm_leave_code(lv.get('leave_type'))
+                d_cur = max(sd, start_date)
+                d_end = min(ed, end_date)
+                while d_cur <= d_end:
+                    approved_leave_map[(eid_l, d_cur)] = code
+                    d_cur += timedelta(days=1)
+        except Exception as lv_err:
+            print("Roster report approved leaves lookup warning:", lv_err)
+
+    permission_map = {}  # {(emp_id, 'YYYY-MM-DD'): {'status': ..., 'session': ..., 'time_slot': ...}}
+    if emp_ids_list:
+        try:
+            perm_docs = list(db['employees_permission_requests'].find(
+                {
+                    'employee_id': {'$in': emp_ids_list},
+                    'date': {'$gte': start_date.strftime('%Y-%m-%d'), '$lte': end_date.strftime('%Y-%m-%d')},
+                    'status': {'$in': ['Approved', 'Pending', 'Pending Incharge', 'Pending HOD', 'Pending AVP', 'Pending Admin']},
+                },
+                {'_id': 0, 'employee_id': 1, 'date': 1, 'status': 1, 'session': 1, 'time_slot': 1}
+            ))
+            for pm in perm_docs:
+                eid_p = str(pm.get('employee_id') or '').strip()
+                d_str = str(pm.get('date') or '').strip()
+                if not eid_p or not d_str:
+                    continue
+                existing = permission_map.get((eid_p, d_str))
+                if existing and existing.get('status') == 'Approved' and pm.get('status') != 'Approved':
+                    continue
+                permission_map[(eid_p, d_str)] = {
+                    'status': pm.get('status', 'Pending'),
+                    'session': pm.get('session', 'Morning'),
+                    'time_slot': pm.get('time_slot', ''),
+                }
+        except Exception as pm_err:
+            print("Roster report permissions lookup warning:", pm_err)
+
     # 4. Fast Direct Query for Attendance (Grouped by Date & Employee)
     start_dt = datetime.combine(start_date - timedelta(days=1), datetime.min.time())
     end_dt = datetime.combine(end_date + timedelta(days=1), datetime.max.time())
@@ -258,6 +334,9 @@ def roster_attendance_report(request):
             
             shift_obj = schedule_map.get((emp_id, current_date))
             punches = attendance_map.get((emp_id, current_date), [])
+            approved_leave_code = approved_leave_map.get((emp_id, current_date))
+            perm_info = permission_map.get((emp_id, current_date.strftime('%Y-%m-%d')))
+            has_approved_perm = bool(perm_info and perm_info.get('status') == 'Approved')
             
             # Default values
             shift_name = "Off/Unassigned"
@@ -318,15 +397,22 @@ def roster_attendance_report(request):
                         status = "Single Punch"
                     total_hours_str = "0h 0m"
 
-            # Check if Absent (Shift assigned but no punches)
-            if shift_obj and not punches:
-                if is_leave_shift:
-                    status = shift_name
+            # Check Approved Leave or Approved 1-Hr Permission when no punches exist (or shift wasn't overwritten)
+            if not punches:
+                if approved_leave_code:
+                    status = approved_leave_code
+                    if not is_leave_shift:
+                        shift_name = approved_leave_code
+                elif has_approved_perm:
+                    status = "PERM"
+                    late_early_hrs = "1h Perm"
+                elif shift_obj:
+                    if is_leave_shift:
+                        status = "PH" if shift_name.upper() == "NH" else shift_name
+                    else:
+                        status = "Absent"
                 else:
-                    status = "Absent"
-            # Check if Week Off (No shift assigned)
-            elif not shift_obj and not punches:
-                status = "Week Off/Holiday"
+                    status = "Week Off/Holiday"
             
             # Refine status based on shift timings if present and employee was present
             if status == "Present" and shift_obj and check_in_dt and check_out_dt:
@@ -362,6 +448,23 @@ def roster_attendance_report(request):
                     late_mins = int(late_seconds // 60) if late_seconds > 0 else 0
                     early_mins = int(early_seconds // 60) if early_seconds > 0 else 0
 
+                    # Waive up to 60 minutes if Approved 1-Hr Permission exists for this day
+                    if has_approved_perm:
+                        waiver_rem = 60
+                        sess = str(perm_info.get('session') or '').lower()
+                        if 'evening' in sess:
+                            used = min(early_mins, waiver_rem)
+                            early_mins -= used
+                            waiver_rem -= used
+                            if waiver_rem > 0 and late_mins > 0:
+                                late_mins = max(0, late_mins - waiver_rem)
+                        else:
+                            used = min(late_mins, waiver_rem)
+                            late_mins -= used
+                            waiver_rem -= used
+                            if waiver_rem > 0 and early_mins > 0:
+                                early_mins = max(0, early_mins - waiver_rem)
+
                     # Only late if arriving strictly after the 10-min grace period
                     is_late_login = late_mins > 0
                     is_early_checkout = early_mins > 10
@@ -371,6 +474,8 @@ def roster_attendance_report(request):
                         dev_parts.append(f"Late: {late_mins}m")
                     if is_early_checkout and early_mins > 0:
                         dev_parts.append(f"Early: {early_mins}m")
+                    if has_approved_perm:
+                        dev_parts.append("1h Perm Waived")
                     if dev_parts:
                         late_early_hrs = ", ".join(dev_parts)
 
@@ -400,7 +505,9 @@ def roster_attendance_report(request):
                 "check_out": check_out_str,
                 "total_hours": total_hours_str,
                 "late_early_hrs": late_early_hrs,
-                "status": status
+                "status": status,
+                "permission_status": perm_info.get('status') if perm_info else None,
+                "permission_session": perm_info.get('session') if perm_info else None,
             })
 
     # 6. Export Support

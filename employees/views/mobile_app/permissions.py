@@ -33,6 +33,55 @@ def resolve_perm_department(r_doc, reg_map=None, dept_map=None, prof_dept_map=No
     return resolved
 
 
+def _resolve_next_permission_status(employee_id, dept_key, ctx=None, profile=None, db=None):
+    """
+    Determines hierarchical approval status for a 1-hour permission request:
+    Pending Incharge -> Pending HOD -> Pending AVP -> Pending Admin.
+    Respects HR-R-HOD even when combined with SD-R-HR (e.g. 60401).
+    """
+    from employees.views.common.utils import (
+        get_profile_hr_role_and_depts,
+        get_department_hr_approvers,
+        _extract_all_roles_from_profile,
+    )
+    if db is None:
+        db = get_diagnostics_db()
+    if profile is None:
+        profile = db['backend_diagnostics_profile'].find_one(
+            {"$or": [{"employeeId": str(employee_id).strip()}, {"employee_id": str(employee_id).strip()}]}
+        )
+
+    all_roles = _extract_all_roles_from_profile(profile)
+    prof_info = get_profile_hr_role_and_depts(employee_id)
+    requester_role = ((prof_info.get('role') if prof_info else '') or '').strip().upper()
+    ctx = ctx or {}
+
+    approvers_info = get_department_hr_approvers(dept_key, db=db) if dept_key else {'has_incharge': False, 'has_hod': False, 'has_avp': False}
+    has_incharge = approvers_info.get('has_incharge', False)
+    has_hod = approvers_info.get('has_hod', False)
+    has_avp = approvers_info.get('has_avp', False)
+
+    is_req_avp = ('HR-R-AVP' in all_roles) or requester_role in {'HR-R-AVP', 'AVP'} or bool(ctx.get('is_avp'))
+    is_req_hod = ('HR-R-HOD' in all_roles) or requester_role in {'HR-R-HOD', 'HOD'} or bool(ctx.get('is_hod'))
+    is_req_inc = ('HR-R-INC' in all_roles) or requester_role in {'HR-R-INC', 'INCHARGE', 'INC'} or bool(ctx.get('is_incharge'))
+
+    if is_req_avp:
+        return 'Pending Admin'
+    if is_req_hod:
+        return 'Pending AVP' if has_avp else 'Pending Admin'
+    if is_req_inc:
+        if has_hod:
+            return 'Pending HOD'
+        return 'Pending AVP' if has_avp else 'Pending Admin'
+    if has_incharge:
+        return 'Pending Incharge'
+    if has_hod:
+        return 'Pending HOD'
+    if has_avp:
+        return 'Pending AVP'
+    return 'Pending Admin'
+
+
 def get_permissions_collection():
     client = get_mongo_client()
     from django.conf import settings
@@ -149,31 +198,21 @@ def submit_permission_request(request):
         if not dept_name or dept_name == "Unassigned":
             dept_name = raw_dept if (raw_dept and not str(raw_dept).upper().startswith("DEPT")) else "General"
 
-        # Determine 3-tier initial status (Incharge -> HOD -> AVP) using Global.backend_diagnostics_profile
+        # Determine 4-tier initial status (Incharge -> HOD -> AVP -> Admin) using Global.backend_diagnostics_profile
         dept_to_check = raw_dept or dept_name
-        approvers_info = get_department_hr_approvers(dept_to_check) if dept_to_check else {'has_incharge': False, 'has_hod': False}
-        has_incharge = approvers_info['has_incharge']
-        has_hod = approvers_info['has_hod']
-
-        is_req_hod = (requester_role in {'HR-R-HOD', 'HOD'}) or (is_self_request and ctx.get('is_hod'))
-        is_req_inc = (requester_role in {'HR-R-INC', 'INCHARGE', 'INC'}) or (is_self_request and ctx.get('is_incharge'))
-
-        if is_req_hod:
-            initial_status = 'Pending AVP'
-            target_reviewer = 'AVP/HR'
-        elif is_req_inc:
-            initial_status = 'Pending HOD' if has_hod else 'Pending AVP'
-            target_reviewer = 'HOD' if has_hod else 'AVP'
-        else:
-            if has_incharge:
-                initial_status = 'Pending Incharge'
-                target_reviewer = 'Incharge'
-            elif has_hod:
-                initial_status = 'Pending HOD'
-                target_reviewer = 'HOD'
-            else:
-                initial_status = 'Pending AVP'
-                target_reviewer = 'AVP'
+        initial_status = _resolve_next_permission_status(
+            employee_id,
+            dept_to_check,
+            ctx=ctx if is_self_request else None,
+            profile=profile,
+            db=db,
+        )
+        target_reviewer = (
+            'Admin' if initial_status == 'Pending Admin' else
+            'AVP' if initial_status == 'Pending AVP' else
+            'HOD' if initial_status == 'Pending HOD' else
+            'Incharge'
+        )
 
         now_dt = datetime.utcnow()
         req_id = f"perm-{uuid.uuid4().hex[:10]}"
@@ -318,7 +357,9 @@ def get_my_permission_requests(request):
                 "hod_date": r.get('hod_date'),
                 "reviewed_by": r.get('reviewed_by') or r.get('hod_name') or r.get('incharge_name'),
                 "reviewed_on": r.get('reviewed_on') or r.get('hod_date') or r.get('incharge_date'),
-                "admin_remarks": r.get('admin_remarks') or r.get('hod_remarks') or r.get('incharge_remarks', '')
+                "admin_remarks": r.get('admin_remarks') or r.get('hod_remarks') or r.get('incharge_remarks', ''),
+                "is_admin_direct": (r.get('status') == 'Pending Admin'),
+                "is_avp_request": (r.get('status') == 'Pending Admin'),
             })
 
         # Calculate quota for the selected month
@@ -540,7 +581,9 @@ def get_pending_permission_requests(request):
                 "hod_date": r.get('hod_date'),
                 "reviewed_by": r.get('reviewed_by') or r.get('hod_name') or r.get('incharge_name'),
                 "reviewed_on": r.get('reviewed_on') or r.get('hod_date') or r.get('incharge_date'),
-                "admin_remarks": r.get('admin_remarks') or r.get('hod_remarks') or r.get('incharge_remarks', '')
+                "admin_remarks": r.get('admin_remarks') or r.get('hod_remarks') or r.get('incharge_remarks', ''),
+                "is_admin_direct": (r.get('status') == 'Pending Admin'),
+                "is_avp_request": (r.get('status') == 'Pending Admin'),
             })
 
         return Response({
@@ -592,6 +635,10 @@ def review_permission_request(request):
             return Response({"error": "Permission request not found."}, status=status.HTTP_404_NOT_FOUND)
 
         ctx = get_request_user_approval_context(request)
+        caller_id = str(ctx.get('employee_id') or '').strip()
+        if caller_id and caller_id == str(perm_req.get('employee_id') or '').strip():
+            return Response({"error": "You cannot approve or reject your own permission request."}, status=status.HTTP_403_FORBIDDEN)
+
         is_incharge = ctx['is_incharge'] or (reviewer_role in {'HR-R-INC', 'INCHARGE', 'INC'})
         is_hod = (ctx['is_hod'] or (reviewer_role in {'HR-R-HOD', 'HOD'})) and not ctx['is_avp']
         is_avp = ctx['is_avp'] or (reviewer_role in {'HR-R-AVP', 'AVP'})
@@ -627,21 +674,26 @@ def review_permission_request(request):
             update_fields["admin_remarks"] = admin_remarks
 
             if new_status == 'Approved':
-                # Check if department has HOD in Global.backend_diagnostics_profile; if no HOD exists, forward directly to AVP
+                # Check if department has HOD/AVP in Global.backend_diagnostics_profile; fallback to Pending Admin
                 from employees.views.common.utils import get_department_hr_approvers
                 req_dept = perm_req.get('department_code') or perm_req.get('department')
-                has_hod = get_department_hr_approvers(req_dept)['has_hod'] if req_dept else False
+                approvers = get_department_hr_approvers(req_dept) if req_dept else {'has_hod': False, 'has_avp': False}
 
-                if has_hod:
+                if approvers.get('has_hod'):
                     resulting_status = 'Pending HOD'
                     action_msg = f"Permission recommended by Incharge {reviewer_name} and forwarded to HOD."
                     notif_title = "Permission Recommended ⏱️"
                     notif_msg = f"Your 1-hour permission request for {date_str} ({session_str}) has been recommended by Incharge {reviewer_name} and forwarded to HOD for final approval."
-                else:
+                elif approvers.get('has_avp'):
                     resulting_status = 'Pending AVP'
                     action_msg = f"Permission recommended by Incharge {reviewer_name} and forwarded to AVP."
                     notif_title = "Permission Recommended ⏱️"
                     notif_msg = f"Your 1-hour permission request for {date_str} ({session_str}) has been recommended by Incharge {reviewer_name} and forwarded to AVP for final approval."
+                else:
+                    resulting_status = 'Pending Admin'
+                    action_msg = f"Permission recommended by Incharge {reviewer_name} and forwarded to Admin."
+                    notif_title = "Permission Recommended ⏱️"
+                    notif_msg = f"Your 1-hour permission request for {date_str} ({session_str}) has been recommended by Incharge {reviewer_name} and forwarded to Admin for final approval."
                 update_fields["status"] = resulting_status
             else:
                 resulting_status = 'Rejected'
@@ -792,7 +844,7 @@ def reroute_pending_permissions_for_departments(dept_keys_raw):
 
         requests_col = get_permissions_collection()
         pending_docs = list(requests_col.find({
-            "status": {"$in": ["Pending", "Pending AVP", "Pending HOD", "Pending Incharge"]},
+            "status": {"$in": ["Pending", "Pending Admin", "Pending AVP", "Pending HOD", "Pending Incharge"]},
             "hod_action": None,
         }))
 
@@ -807,16 +859,10 @@ def reroute_pending_permissions_for_departments(dept_keys_raw):
                 continue
 
             dept_key = doc.get('department_code') or doc.get('department') or ''
-            approvers = get_department_hr_approvers(dept_key) if dept_key else {'has_incharge': False, 'has_hod': False}
-
-            if doc.get('incharge_action') == 'Approved':
-                target_status = 'Pending HOD' if approvers.get('has_hod') else 'Pending AVP'
-            elif approvers.get('has_incharge'):
-                target_status = 'Pending Incharge'
-            elif approvers.get('has_hod'):
-                target_status = 'Pending HOD'
-            else:
-                target_status = 'Pending AVP'
+            target_status = _resolve_next_permission_status(eid, dept_key)
+            if doc.get('incharge_action') == 'Approved' and target_status == 'Pending Incharge':
+                approvers = get_department_hr_approvers(dept_key) if dept_key else {'has_hod': False, 'has_avp': False}
+                target_status = 'Pending HOD' if approvers.get('has_hod') else ('Pending AVP' if approvers.get('has_avp') else 'Pending Admin')
 
             if target_status != doc.get('status'):
                 requests_col.update_one(
