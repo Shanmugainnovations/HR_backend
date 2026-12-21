@@ -233,12 +233,15 @@ def calculate_attendance_metrics_from_roster(target_month=None, employee_ids=Non
     except Exception as e:
         logger.warning(f"Error querying leaves for payroll: {e}")
 
-    # 3b. Fetch granted permissions from backend_diagnostics_permissions
+    # 3b. Fetch granted/approved permissions from backend_diagnostics_permissions
     permissions_map = {}
     try:
         perm_col = db['backend_diagnostics_permissions']
         date_strs = [d.strftime('%Y-%m-%d') for d in report_dates]
-        perm_query = {'date': {'$in': date_strs}}
+        perm_query = {
+            'date': {'$in': date_strs},
+            '$or': [{'status': 'Approved'}, {'status': {'$exists': False}}, {'status': None}, {'status': ''}]
+        }
         if employee_ids:
             perm_query['employeeId'] = {'$in': [str(eid) for eid in employee_ids]}
         for p in perm_col.find(perm_query):
@@ -304,7 +307,7 @@ def calculate_attendance_metrics_from_roster(target_month=None, employee_ids=Non
                     # Check for granted 1-hour permission on this date
                     date_str = current_date.strftime('%Y-%m-%d')
                     perm_doc = permissions_map.get((eid, date_str))
-                    perm_mins = int(perm_doc.get('durationMins', 60)) if perm_doc else 0
+                    perm_mins = int(perm_doc.get('durationMins') or perm_doc.get('duration_mins') or 60) if perm_doc else 0
                     effective_shortfall = max(0, shortfall - perm_mins)
                     grace_period = 10
 
@@ -313,7 +316,12 @@ def calculate_attendance_metrics_from_roster(target_month=None, employee_ids=Non
                         if net_shortfall > 0:
                             day_shortfall_mins = net_shortfall
                             day_shortfall_str = f"{net_shortfall // 60}h {net_shortfall % 60:02d}m" if net_shortfall >= 60 else f"{net_shortfall}m"
-                            late_minutes_list.append(net_shortfall)
+                            # Pass effective_shortfall (not net_shortfall) so calculate_late_hours_lop does not subtract the 10m grace period twice
+                            late_minutes_list.append(effective_shortfall)
+                            penalty_label = (
+                                'Heavy Delay (1.0 Day LOP)' if effective_shortfall > 60
+                                else ('Heavy Delay (0.5 Day LOP)' if effective_shortfall > 30 else 'Occasion Shortfall')
+                            )
                             late_events_list.append({
                                 'date': date_str,
                                 'day_name': current_date.strftime('%a'),
@@ -334,8 +342,8 @@ def calculate_attendance_metrics_from_roster(target_month=None, employee_ids=Non
                                 'grace_mins': grace_period,
                                 'net_shortfall_mins': net_shortfall,
                                 'shortfall_str': day_shortfall_str,
-                                'is_heavy': net_shortfall >= 60,
-                                'penalty_type': 'Heavy Delay (1.0 Day LOP)' if net_shortfall >= 120 else ('Heavy Delay (0.5 Day LOP)' if net_shortfall >= 60 else 'Occasion Shortfall')
+                                'is_heavy': effective_shortfall > 30,
+                                'penalty_type': penalty_label
                             })
                     elif perm_doc and shortfall > 0:
                         # Shortfall was fully waived by permission!
@@ -448,6 +456,228 @@ def calculate_attendance_metrics_from_roster(target_month=None, employee_ids=Non
         }
 
     return metrics, total_days_in_month
+
+
+def parse_payroll_num(val, default=0.0):
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().replace(',', '')
+    if not s:
+        return default
+    try:
+        return float(s)
+    except Exception:
+        return default
+
+
+def compute_salary_components(profile):
+    """
+    Single source of truth for employee salary earnings & statutory deductions
+    from profile['salaryDetails'].
+    """
+    salary_info = (profile or {}).get('salaryDetails', {}) or {}
+    basic = parse_payroll_num(salary_info.get('basicSalary'))
+    hra = parse_payroll_num(salary_info.get('hra'), round(basic * 0.20, 2) if basic > 0 else 0.0)
+    allowances = parse_payroll_num(
+        salary_info.get('allowances') if salary_info.get('allowances') is not None else salary_info.get('otherAllowances'),
+        round(basic * 0.10, 2) if basic > 0 else 0.0
+    )
+    gross = parse_payroll_num(salary_info.get('grossSalary'), basic + hra + allowances)
+    if gross == 0.0:
+        gross = basic
+
+    # Statutory Contributions (New EPFO Rules: Wage ceiling ₹25,000, Max PF ₹3,000)
+    pf_val = parse_payroll_num(salary_info.get('pfEmployee'))
+    if pf_val == 0.0 and basic > 0 and salary_info.get('pfApplicable', True):
+        pf_val = 3000.0 if basic >= 25000 else round(basic * 0.12, 2)
+
+    esi_val = round(gross * 0.0075, 2) if (gross <= 21000 and gross > 0 and salary_info.get('esiApplicable', True)) else 0.0
+    pt_val = parse_payroll_num(salary_info.get('professionalTax'), 0.0)
+    tds_val = parse_payroll_num(salary_info.get('tds') if salary_info.get('tds') is not None else salary_info.get('tdsDeduction'), 0.0)
+
+    return {
+        'basicSalary': round(basic, 2),
+        'hra': round(hra, 2),
+        'allowances': round(allowances, 2),
+        'grossSalary': round(gross, 2),
+        'pf': round(pf_val, 2),
+        'esi': round(esi_val, 2),
+        'professionalTax': round(pt_val, 2),
+        'tdsDeduction': round(tds_val, 2),
+    }
+
+
+def recalculate_payroll_totals(doc):
+    """
+    Single source of truth for totalDeductions and netSalary on any payroll document.
+    Ensures lopDeduction (absent LOP), lateDeduction (late LOP), statutory deductions,
+    manualDeduction, fines, otherDeductions, clEncashment, and incentives all tally.
+    """
+    gross = parse_payroll_num(doc.get('grossSalary'))
+    cl_encash = parse_payroll_num(doc.get('clEncashment'))
+    incentives = parse_payroll_num(doc.get('incentives'))
+    total_earnings = gross + cl_encash + incentives
+
+    pf = parse_payroll_num(doc.get('pf') if doc.get('pf') is not None else doc.get('pfDeduction'))
+    esi = parse_payroll_num(doc.get('esi') if doc.get('esi') is not None else doc.get('esiDeduction'))
+    pt = parse_payroll_num(doc.get('professionalTax'))
+    lop_ded = parse_payroll_num(doc.get('lopDeduction'))
+    late_ded = parse_payroll_num(doc.get('lateDeduction'))
+    tds = parse_payroll_num(doc.get('tdsDeduction'))
+    mess_eb = parse_payroll_num(doc.get('messEb'))
+    caution = parse_payroll_num(doc.get('cautionDeposit'))
+    uniform = parse_payroll_num(doc.get('uniformId'))
+    vaccine = parse_payroll_num(doc.get('vaccineDeduction'))
+    fines = parse_payroll_num(doc.get('fines'))
+    other_ded = parse_payroll_num(doc.get('otherDeductions'))
+    manual_ded = parse_payroll_num(doc.get('manualDeduction'))
+
+    tot_ded = round(
+        pf + esi + pt + lop_ded + late_ded + tds + mess_eb + caution + uniform + vaccine + fines + other_ded + manual_ded,
+        2
+    )
+    net = max(0.0, round(total_earnings - tot_ded, 2))
+    doc['totalDeductions'] = tot_ded
+    doc['netSalary'] = net
+    return tot_ded, net
+
+
+def build_employee_payroll_doc(
+    profile,
+    att_metric,
+    reg_doc,
+    existing_doc,
+    target_month,
+    from_date_str,
+    to_date_str,
+    period_key,
+    total_month_days,
+    clean_dept,
+    s_no=0,
+    now_ts=None,
+    preserve_manual_late=False,
+):
+    """
+    Unified builder for a monthly payroll document used across monthly_payroll_view,
+    populate_month_payroll_if_missing, and sync_department_payroll_from_attendance.
+    """
+    now_ts = now_ts or datetime.utcnow()
+    emp_id = str(profile.get('employeeId', '')).strip()
+    bank_info = profile.get('bankDetails', {}) or {}
+    sal = compute_salary_components(profile)
+
+    basic = sal['basicSalary']
+    hra = sal['hra']
+    allowances = sal['allowances']
+    gross = sal['grossSalary']
+    pf_val = sal['pf']
+    esi_val = sal['esi']
+    pt_val = sal['professionalTax']
+
+    att_metric = att_metric or {
+        'present_days': 0,
+        'lop_days': 0.0,
+        'sp_days': 0,
+        'late_lop_days': 0.0,
+        'late_lop_info': {},
+        'late_events_list': [],
+    }
+
+    if reg_doc:
+        present_days = float(reg_doc.get('regularizedPresentDays', att_metric.get('present_days', 0)) or 0)
+        absent_lop_days = float(reg_doc.get('regularizedLopDays', att_metric.get('lop_days', 0.0)) or 0)
+        sp_days = int(reg_doc.get('regularizedSpDays', att_metric.get('sp_days', 0)) or 0)
+        is_reg = True
+        reg_reason = reg_doc.get('reason', '')
+    else:
+        present_days = float(att_metric.get('present_days', 0) or 0)
+        absent_lop_days = float(att_metric.get('lop_days', 0.0) or 0)
+        sp_days = int(att_metric.get('sp_days', 0) or 0)
+        is_reg = False
+        reg_reason = ''
+
+    late_lop_days = float(att_metric.get('late_lop_days', 0.0) or 0)
+    total_lop_days = round(absent_lop_days + late_lop_days, 2)
+
+    daily_gross = (gross / total_month_days) if (total_month_days > 0 and gross > 0) else 0.0
+    absent_lop_ded = round(daily_gross * absent_lop_days, 2) if absent_lop_days > 0 else 0.0
+    auto_late_ded = round(daily_gross * late_lop_days, 2) if late_lop_days > 0 else 0.0
+
+    ex = existing_doc or {}
+    cl_encash = parse_payroll_num(ex.get('clEncashment'))
+    incentives = parse_payroll_num(ex.get('incentives'))
+    late_ded = parse_payroll_num(ex.get('lateDeduction'), auto_late_ded) if preserve_manual_late else auto_late_ded
+
+    pay_doc = {
+        's_no': s_no,
+        'month': target_month,
+        'fromDate': from_date_str,
+        'toDate': to_date_str,
+        'periodKey': period_key,
+        'employeeId': emp_id,
+        'employeeName': profile.get('employeeName') or profile.get('name') or profile.get('employee_name') or f"Employee {emp_id}",
+        'department': clean_dept,
+        'designation': profile.get('designation', 'Employee'),
+        'paymentMode': ex.get('paymentMode') or bank_info.get('paymentMode', 'Bank Transfer'),
+        'bankName': bank_info.get('bankName', ''),
+        'accountNumber': bank_info.get('accountNumber', ''),
+        'ifscCode': bank_info.get('ifscCode', ''),
+        'panNumber': bank_info.get('panNumber', ''),
+
+        # Attendance
+        'totalMonthDays': total_month_days,
+        'presentDays': round(present_days, 1),
+        'lopDays': total_lop_days,
+        'absentLopDays': round(absent_lop_days, 2),
+        'lateLopDays': round(late_lop_days, 2),
+        'lateLopInfo': att_metric.get('late_lop_info', {}),
+        'lateEventsList': att_metric.get('late_events_list', []),
+        'spDays': sp_days,
+        'isRegularized': is_reg,
+        'regularizationReason': reg_reason,
+
+        # Earnings
+        'basicSalary': basic,
+        'hra': hra,
+        'allowances': allowances,
+        'clEncashment': cl_encash,
+        'incentives': incentives,
+        'grossSalary': gross,
+
+        # Deductions
+        'lopDeduction': absent_lop_ded,
+        'lateDeduction': late_ded,
+        'pf': pf_val,
+        'esi': esi_val,
+        'professionalTax': pt_val,
+        'tdsDeduction': parse_payroll_num(ex.get('tdsDeduction'), sal['tdsDeduction']),
+        'messEb': parse_payroll_num(ex.get('messEb')),
+        'cautionDeposit': parse_payroll_num(ex.get('cautionDeposit')),
+        'uniformId': parse_payroll_num(ex.get('uniformId')),
+        'vaccineDeduction': parse_payroll_num(ex.get('vaccineDeduction')),
+        'fines': parse_payroll_num(ex.get('fines')),
+        'fineRemarks': ex.get('fineRemarks', ''),
+        'otherDeductions': parse_payroll_num(ex.get('otherDeductions')),
+        'otherDeductionsRemarks': ex.get('otherDeductionsRemarks', ''),
+        'manualDeduction': parse_payroll_num(ex.get('manualDeduction')),
+        'manualDeductionType': ex.get('manualDeductionType', ''),
+        'manualDeductionReason': ex.get('manualDeductionReason', ''),
+
+        'status': ex.get('status', 'Draft'),
+        'departmentStatus': ex.get('departmentStatus', 'Draft'),
+        'hasHodEdits': ex.get('hasHodEdits', False),
+        'auditTrail': ex.get('auditTrail', []),
+        'hodApprovedBy': ex.get('hodApprovedBy'),
+        'hodApprovedAt': ex.get('hodApprovedAt'),
+        'adminApprovedBy': ex.get('adminApprovedBy'),
+        'adminApprovedAt': ex.get('adminApprovedAt'),
+        'created_at': ex.get('created_at', now_ts),
+        'updated_at': now_ts,
+    }
+    recalculate_payroll_totals(pay_doc)
+    return pay_doc
 
 
 @api_view(['GET', 'POST'])
@@ -718,19 +948,6 @@ def monthly_payroll_view(request):
                 return depts_map[raw_s.lower()]
             return raw_s
 
-        def parse_num(val, default=0.0):
-            if val is None:
-                return default
-            if isinstance(val, (int, float)):
-                return float(val)
-            s = str(val).strip().replace(',', '')
-            if not s:
-                return default
-            try:
-                return float(s)
-            except:
-                return default
-
         # Fetch any attendance regularizations for this period
         reg_col = db['backend_diagnostics_attendance_regularization']
         reg_records = list(reg_col.find({
@@ -742,153 +959,26 @@ def monthly_payroll_view(request):
             emp_id = str(p.get('employeeId', '')).strip()
             if not emp_id:
                 continue
-                
-            salary_info = p.get('salaryDetails', {}) or {}
-            bank_info = p.get('bankDetails', {}) or {}
-            
-            basic = parse_num(salary_info.get('basicSalary'))
-            hra = parse_num(salary_info.get('hra'), round(basic * 0.20, 2) if basic > 0 else 0.0)
-            allowances = parse_num(salary_info.get('allowances'), round(basic * 0.10, 2) if basic > 0 else 0.0)
-            gross = parse_num(salary_info.get('grossSalary'), basic + hra + allowances)
-            if gross == 0.0:
-                gross = basic
-                
-            # Statutory Contributions (New EPFO Rules: Wage ceiling ₹25,000, Max PF ₹3,000)
-            pf_val = parse_num(salary_info.get('pfEmployee'))
-            if pf_val == 0.0 and basic > 0 and salary_info.get('pfApplicable', True):
-                pf_val = 3000.0 if basic >= 25000 else round(basic * 0.12, 2)
-                
-            esi_val = round(gross * 0.0075, 2) if (gross <= 21000 and gross > 0 and salary_info.get('esiApplicable', True)) else 0.0
-            pt_val = parse_num(salary_info.get('professionalTax'), 0.0)
-            
-            # Duty Roster Driven Present, LOP & Late Hours Metrics
-            att_metric = attendance_map.get(emp_id, {
-                'present_days': 0,
-                'lop_days': 0.0,
-                'late_lop_days': 0.0,
-                'late_lop_info': {}
-            })
 
-            reg_doc = reg_map.get(emp_id)
-            if reg_doc:
-                present_days = float(reg_doc.get('regularizedPresentDays', att_metric.get('present_days', 0)) or 0)
-                absent_lop_days = float(reg_doc.get('regularizedLopDays', att_metric.get('lop_days', 0.0)) or 0)
-                sp_days = int(reg_doc.get('regularizedSpDays', att_metric.get('sp_days', 0)) or 0)
-                is_reg = True
-                reg_reason = reg_doc.get('reason', '')
-            else:
-                present_days = att_metric.get('present_days', 0)
-                absent_lop_days = att_metric.get('lop_days', 0.0)
-                sp_days = att_metric.get('sp_days', 0)
-                is_reg = False
-                reg_reason = ''
-
-            late_lop_days = att_metric.get('late_lop_days', 0.0)
-            total_lop_days = round(absent_lop_days + late_lop_days, 2)
-
-            # LOP deduction calculation based on gross daily rate
-            daily_gross = (gross / total_month_days) if (total_month_days > 0 and gross > 0) else 0.0
-            absent_lop_ded = round(daily_gross * absent_lop_days, 2) if absent_lop_days > 0 else 0.0
-
-            # Preserve any existing adjustments / approval status if recalculating
-            existing_doc = existing_map.get(emp_id)
-            cl_encash = existing_doc.get('clEncashment', 0.0) if existing_doc else 0.0
-            incentives = existing_doc.get('incentives', 0.0) if existing_doc else 0.0
-            
-            # Auto-calculate late penalty in rupees from late_lop_days (Roster Shortfall matrix)
-            auto_late_ded = round(daily_gross * late_lop_days, 2) if late_lop_days > 0 else 0.0
-            late_ded = existing_doc.get('lateDeduction', auto_late_ded) if existing_doc else auto_late_ded
-            lop_deduction = absent_lop_ded  # Absent LOP only, late deduction is tracked separately in lateDeduction
-
-            tds_ded = existing_doc.get('tdsDeduction', 0.0) if existing_doc else 0.0
-            mess_eb = existing_doc.get('messEb', 0.0) if existing_doc else 0.0
-            caution_dep = existing_doc.get('cautionDeposit', 0.0) if existing_doc else 0.0
-            uniform_id = existing_doc.get('uniformId', 0.0) if existing_doc else 0.0
-            vaccine_ded = existing_doc.get('vaccineDeduction', 0.0) if existing_doc else 0.0
-            fines = existing_doc.get('fines', 0.0) if existing_doc else 0.0
-            fine_remarks = existing_doc.get('fineRemarks', '') if existing_doc else ''
-            other_ded = existing_doc.get('otherDeductions', 0.0) if existing_doc else 0.0
-            other_ded_remarks = existing_doc.get('otherDeductionsRemarks', '') if existing_doc else ''
-
-            dept_status = existing_doc.get('departmentStatus', 'Draft') if existing_doc else 'Draft'
-            rec_status = existing_doc.get('status', 'Draft') if existing_doc else 'Draft'
-            audit_trail = existing_doc.get('auditTrail', []) if existing_doc else []
-            has_hod_edits = existing_doc.get('hasHodEdits', False) if existing_doc else False
-            hod_by = existing_doc.get('hodApprovedBy') if existing_doc else None
-            hod_at = existing_doc.get('hodApprovedAt') if existing_doc else None
-            adm_by = existing_doc.get('adminApprovedBy') if existing_doc else None
-            adm_at = existing_doc.get('adminApprovedAt') if existing_doc else None
-
-            # Total deductions = Statutory (PF, ESI, PT) + Absent LOP + Late LOP + Other deductions
-            tot_ded = round(pf_val + esi_val + pt_val + lop_deduction + late_ded + tds_ded + mess_eb + caution_dep + uniform_id + vaccine_ded + fines + other_ded, 2)
-            net = max(0.0, round((gross + cl_encash + incentives) - tot_ded, 2))
-            
             clean_dept = get_clean_dept(p.get('department'))
-
-            pay_doc = {
-                's_no': idx,
-                'month': target_month,
-                'fromDate': from_date_str,
-                'toDate': to_date_str,
-                'periodKey': period_key,
-                'employeeId': emp_id,
-                'employeeName': p.get('employeeName', '') or p.get('name', 'N/A'),
-                'department': clean_dept,
-                'designation': p.get('designation', 'Employee'),
-                'paymentMode': bank_info.get('paymentMode', 'Bank Transfer'),
-                'bankName': bank_info.get('bankName', ''),
-                'accountNumber': bank_info.get('accountNumber', ''),
-                'ifscCode': bank_info.get('ifscCode', ''),
-                
-                # Attendance
-                'totalMonthDays': total_month_days,
-                'presentDays': present_days,
-                'lopDays': total_lop_days,
-                'absentLopDays': absent_lop_days,
-                'lateLopDays': late_lop_days,
-                'lateLopInfo': att_metric.get('late_lop_info', {}),
-                'lateEventsList': att_metric.get('late_events_list', []),
-                'spDays': sp_days,
-                'isRegularized': is_reg,
-                'regularizationReason': reg_reason,
-                
-                # Earnings
-                'basicSalary': basic,
-                'hra': hra,
-                'allowances': allowances,
-                'clEncashment': cl_encash,
-                'incentives': incentives,
-                'grossSalary': gross,
-                
-                # Deductions
-                'lopDeduction': lop_deduction,
-                'lateDeduction': late_ded,
-                'pf': pf_val,
-                'esi': esi_val,
-                'professionalTax': pt_val,
-                'tdsDeduction': tds_ded,
-                'messEb': mess_eb,
-                'cautionDeposit': caution_dep,
-                'uniformId': uniform_id,
-                'vaccineDeduction': vaccine_ded,
-                'fines': fines,
-                'fineRemarks': fine_remarks,
-                'otherDeductions': other_ded,
-                'otherDeductionsRemarks': other_ded_remarks,
-                'totalDeductions': tot_ded,
-                
-                'netSalary': net,
-                'status': rec_status,
-                'departmentStatus': dept_status,
-                'hasHodEdits': has_hod_edits,
-                'auditTrail': audit_trail,
-                'hodApprovedBy': hod_by,
-                'hodApprovedAt': hod_at,
-                'adminApprovedBy': adm_by,
-                'adminApprovedAt': adm_at,
-                'created_at': now_ts,
-                'updated_at': now_ts,
-            }
+            pay_doc = build_employee_payroll_doc(
+                profile=p,
+                att_metric=attendance_map.get(emp_id),
+                reg_doc=reg_map.get(emp_id),
+                existing_doc=existing_map.get(emp_id),
+                target_month=target_month,
+                from_date_str=from_date_str,
+                to_date_str=to_date_str,
+                period_key=period_key,
+                total_month_days=total_month_days,
+                clean_dept=clean_dept,
+                s_no=idx,
+                now_ts=now_ts,
+                preserve_manual_late=not recalculate,
+            )
+            gross = pay_doc['grossSalary']
+            tot_ded = pay_doc['totalDeductions']
+            net = pay_doc['netSalary']
             
             # Only persist to collection on explicit POST/PUT recalculation or approval
             if request.method in ['POST', 'PUT'] or recalculate:
@@ -1091,14 +1181,23 @@ def update_payroll_entry(request):
                 'error': 'HOD payroll adjustments are disabled. Department attendance must be verified and approved in Attendance Approvals.'
             }, status=status.HTTP_403_FORBIDDEN)
             
-        # Extract editable fields
+        # Extract editable fields (preserve authoritative grossSalary if basic/hra/allowances weren't modified)
         basic = float(data.get('basicSalary', existing.get('basicSalary', 0)) or 0)
         hra = float(data.get('hra', existing.get('hra', 0)) or 0)
         allowances = float(data.get('allowances', existing.get('allowances', 0)) or 0)
         cl_encash = float(data.get('clEncashment', existing.get('clEncashment', 0)) or 0)
         incentives = float(data.get('incentives', existing.get('incentives', 0)) or 0)
-        
-        gross = basic + hra + allowances + cl_encash + incentives
+
+        earnings_changed = (
+            abs(basic - float(existing.get('basicSalary', 0) or 0)) > 0.01
+            or abs(hra - float(existing.get('hra', 0) or 0)) > 0.01
+            or abs(allowances - float(existing.get('allowances', 0) or 0)) > 0.01
+        )
+        if earnings_changed or not existing.get('grossSalary'):
+            base_gross = basic + hra + allowances
+        else:
+            base_gross = float(existing.get('grossSalary', 0) or (basic + hra + allowances))
+        gross = base_gross + cl_encash + incentives
         
         # Deductions
         from employees.views.common.utils import is_admin_user
@@ -1151,7 +1250,8 @@ def update_payroll_entry(request):
                 'error': 'Remarks are mandatory when adding other deductions.'
             }, status=status.HTTP_400_BAD_REQUEST)
         
-        tot_ded = (lop_ded + late_ded + pf + esi + pt + tds + mess_eb + caution + uniform + vaccine + fines + other_ded)
+        manual_ded = parse_payroll_num(data.get('manualDeduction', existing.get('manualDeduction', 0)))
+        tot_ded = (lop_ded + late_ded + pf + esi + pt + tds + mess_eb + caution + uniform + vaccine + fines + other_ded + manual_ded)
         net = max(0.0, gross - tot_ded)
 
         pay_mode = data.get('paymentMode', existing.get('paymentMode', 'Bank Transfer'))
@@ -1162,7 +1262,7 @@ def update_payroll_entry(request):
             'allowances': allowances,
             'clEncashment': cl_encash,
             'incentives': incentives,
-            'grossSalary': round(gross, 2),
+            'grossSalary': round(base_gross, 2),
             
             'presentDays': pres_days,
             'lopDays': lop_days,
@@ -1340,8 +1440,8 @@ def approve_monthly_payroll(request):
 
 def populate_month_payroll_if_missing(month):
     """
-    Ensures draft payroll records exist in backend_diagnostics_payroll for the specified month.
-    If no records exist, generates them from profiles and duty roster attendance.
+    Ensures draft payroll records exist in backend_diagnostics_payroll for the specified month
+    using the standardized 26th-25th hospital cycle and unified payroll builder.
     """
     db = get_mongo_db()
     payroll_col = db['backend_diagnostics_payroll']
@@ -1350,21 +1450,13 @@ def populate_month_payroll_if_missing(month):
         
     profiles_col = db['backend_diagnostics_profile']
     from employees.views.common.utils import get_inactive_employee_ids
+    from employees.views.attendance_management.attendance_approval_views import get_period_dates
     inactive_ids = get_inactive_employee_ids()
     all_profiles = [p for p in profiles_col.find({}) if str(p.get('employeeId', '')).strip() not in inactive_ids]
     if not all_profiles:
         return
 
-    try:
-        parts = month.split('-')
-        y, m = int(parts[0]), int(parts[1])
-    except Exception:
-        now = datetime.now()
-        y, m = now.year, now.month
-        month = f"{y:04d}-{m:02d}"
-    _, last_d = calendar.monthrange(y, m)
-    from_date_str = f"{y:04d}-{m:02d}-01"
-    to_date_str = f"{y:04d}-{m:02d}-{last_d:02d}"
+    month, from_date_str, to_date_str, period_key = get_period_dates(month, cycle='hospital')
 
     all_emp_ids = [str(p.get('employeeId', '')).strip() for p in all_profiles if p.get('employeeId')]
     attendance_map, total_month_days = calculate_attendance_metrics_from_roster(
@@ -1383,109 +1475,32 @@ def populate_month_payroll_if_missing(month):
             depts_map[c.lower().strip()] = n.strip()
             depts_map[n.lower().strip()] = n.strip()
 
+    reg_col = db['backend_diagnostics_attendance_regularization']
+    reg_records = list(reg_col.find({'$or': [{'month': month}, {'periodKey': period_key}]}))
+    reg_map = {str(r.get('employeeId')): r for r in reg_records if r.get('employeeId')}
+
     now_ts = datetime.utcnow()
-    for prof in all_profiles:
+    for idx, prof in enumerate(all_profiles, 1):
         emp_id = str(prof.get('employeeId', '')).strip()
         if not emp_id or emp_id in inactive_ids:
             continue
-        emp_name = prof.get('name') or prof.get('employee_name') or f"Employee {emp_id}"
         dept_raw = prof.get('department') or prof.get('department_name') or 'Admin'
         dept_clean = depts_map.get(str(dept_raw).lower().strip(), dept_raw)
 
-        salary_info = prof.get('salaryDetails', {}) or {}
-        bank_info = prof.get('bankDetails', {}) or {}
-
-        def parse_n(val, default=0.0):
-            if val is None:
-                return default
-            if isinstance(val, (int, float)):
-                return float(val)
-            s = str(val).strip().replace(',', '')
-            if not s:
-                return default
-            try:
-                return float(s)
-            except Exception:
-                return default
-
-        basic = parse_n(salary_info.get('basicSalary'))
-        hra = parse_n(salary_info.get('hra'), round(basic * 0.20, 2) if basic > 0 else 0.0)
-        allowances = parse_n(salary_info.get('allowances'), round(basic * 0.10, 2) if basic > 0 else 0.0)
-        gross = parse_n(salary_info.get('grossSalary'), basic + hra + allowances)
-        if gross == 0.0:
-            gross = basic
-
-        # Statutory PF (New EPFO Rules: Wage ceiling ₹25,000, Max PF ₹3,000)
-        pf = parse_n(salary_info.get('pfEmployee'))
-        if pf == 0.0 and basic > 0 and salary_info.get('pfApplicable', True):
-            pf = 3000.0 if basic >= 25000 else round(basic * 0.12, 2)
-
-        esi = round(gross * 0.0075, 2) if (gross <= 21000 and gross > 0 and salary_info.get('esiApplicable', True)) else 0.0
-        pt = parse_n(salary_info.get('professionalTax'), 0.0)
-
-        att = attendance_map.get(emp_id, {
-            'present_days': total_month_days,
-            'lop_days': 0.0,
-            'sp_days': 0,
-            'late_lop_days': 0.0,
-            'late_lop_info': {}
-        })
-
-        pres = float(att.get('present_days', total_month_days))
-        lop = float(att.get('lop_days', 0.0))
-        sp = int(att.get('sp_days', 0))
-        late_lop = float(att.get('late_lop_days', 0.0))
-        late_lop_info = att.get('late_lop_info', {})
-
-        daily_rate = (gross / total_month_days) if total_month_days > 0 else 0.0
-        lop_ded = round(daily_rate * lop, 2)
-        tot_ded = round(lop_ded + pf + esi + pt, 2)
-        net = max(0.0, round(gross - tot_ded, 2))
-
-        doc = {
-            'month': month,
-            'fromDate': from_date_str,
-            'toDate': to_date_str,
-            'periodKey': month,
-            'employeeId': emp_id,
-            'employeeName': emp_name,
-            'department': dept_clean,
-            'designation': prof.get('designation', ''),
-            'basicSalary': basic,
-            'hra': hra,
-            'allowances': allowances,
-            'clEncashment': 0.0,
-            'incentives': 0.0,
-            'grossSalary': gross,
-            'totalMonthDays': total_month_days,
-            'presentDays': pres,
-            'lopDays': lop,
-            'spDays': sp,
-            'lateLopDays': late_lop,
-            'lateLopInfo': late_lop_info,
-            'lopDeduction': lop_ded,
-            'lateDeduction': 0.0,
-            'pf': pf,
-            'esi': esi,
-            'professionalTax': pt,
-            'tdsDeduction': 0.0,
-            'messEb': 0.0,
-            'cautionDeposit': 0.0,
-            'uniformId': 0.0,
-            'vaccineDeduction': 0.0,
-            'fines': 0.0,
-            'fineRemarks': '',
-            'otherDeductions': 0.0,
-            'otherDeductionsRemarks': '',
-            'totalDeductions': tot_ded,
-            'netSalary': net,
-            'status': 'Draft',
-            'departmentStatus': 'Draft',
-            'hasHodEdits': False,
-            'auditTrail': [],
-            'created_at': now_ts,
-            'updated_at': now_ts,
-        }
+        doc = build_employee_payroll_doc(
+            profile=prof,
+            att_metric=attendance_map.get(emp_id),
+            reg_doc=reg_map.get(emp_id),
+            existing_doc=None,
+            target_month=month,
+            from_date_str=from_date_str,
+            to_date_str=to_date_str,
+            period_key=period_key,
+            total_month_days=total_month_days,
+            clean_dept=dept_clean,
+            s_no=idx,
+            now_ts=now_ts,
+        )
         payroll_col.update_one(
             {'month': month, 'employeeId': emp_id},
             {'$setOnInsert': doc},
@@ -2369,11 +2384,15 @@ def get_late_hours_deductions_report(request):
             else:
                 records = []
 
-        # If no payroll records exist yet for this month, calculate on the fly
+        # If no payroll records exist yet for this month, calculate on the fly using 26th-25th hospital cycle
         if not records:
+            from employees.views.attendance_management.attendance_approval_views import get_period_dates
+            target_month, from_date_str, to_date_str, period_key = get_period_dates(target_month, cycle='hospital')
             attendance_map, total_month_days = calculate_attendance_metrics_from_roster(
                 target_month=target_month,
-                treat_sp_as_present=True
+                treat_sp_as_present=True,
+                from_date=from_date_str,
+                to_date=to_date_str
             )
             # Fetch active profiles
             profile_query = {}
@@ -2387,11 +2406,8 @@ def get_late_hours_deductions_report(request):
                 if not emp_id:
                     continue
                 att = attendance_map.get(emp_id, {})
-                salary_info = p.get('salaryDetails', {}) or {}
-                basic = float(salary_info.get('basicSalary', 0) or 0)
-                hra = float(salary_info.get('hra', 0) or 0)
-                allowances = float(salary_info.get('allowances', 0) or 0)
-                gross = float(salary_info.get('grossSalary', basic + hra + allowances) or basic)
+                sal = compute_salary_components(p)
+                gross = sal['grossSalary']
 
                 daily_gross = (gross / total_month_days) if (total_month_days > 0 and gross > 0) else 0.0
                 late_lop_days = att.get('late_lop_days', 0.0)
@@ -2406,11 +2422,12 @@ def get_late_hours_deductions_report(request):
                     'dailyGross': round(daily_gross, 2),
                     'totalMonthDays': total_month_days,
                     'presentDays': att.get('present_days', 0),
-                    'lopDays': att.get('lop_days', 0.0) + late_lop_days,
+                    'lopDays': round(float(att.get('lop_days', 0.0) or 0) + float(late_lop_days or 0), 2),
                     'absentLopDays': att.get('lop_days', 0.0),
                     'lateLopDays': late_lop_days,
                     'lateLopInfo': att.get('late_lop_info', {}),
                     'lateMinutesList': att.get('late_minutes_list', []),
+                    'lateEventsList': att.get('late_events_list', []),
                     'lateDeduction': late_ded,
                     'departmentStatus': 'Draft',
                     'status': 'Draft'
@@ -2622,15 +2639,21 @@ def get_employee_late_events_breakdown(request):
         payroll_col = db['backend_diagnostics_payroll']
         p_rec = payroll_col.find_one({'month': month_str, 'employeeId': emp_id})
 
+        from employees.views.attendance_management.attendance_approval_views import get_period_dates
+        month_str, from_date_str, to_date_str, _ = get_period_dates(month_str, cycle='hospital')
+
         late_events = []
         if p_rec and p_rec.get('lateEventsList'):
             late_events = p_rec.get('lateEventsList', [])
+            total_month_days = int(p_rec.get('totalMonthDays', 30) or 30)
         else:
-            # Calculate live from roster
-            metrics, _ = calculate_attendance_metrics_from_roster(
+            # Calculate live from roster using 26th-25th hospital cycle
+            metrics, total_month_days = calculate_attendance_metrics_from_roster(
                 target_month=month_str,
                 employee_ids=[emp_id],
-                treat_sp_as_present=True
+                treat_sp_as_present=True,
+                from_date=from_date_str,
+                to_date=to_date_str
             )
             emp_metric = metrics.get(emp_id, {})
             late_events = emp_metric.get('late_events_list', [])
@@ -2640,18 +2663,24 @@ def get_employee_late_events_breakdown(request):
         profile = profiles_col.find_one({'employeeId': emp_id}) or {}
 
         gross = float(p_rec.get('grossSalary', 0)) if p_rec else 0.0
-        daily_rate = round(float(p_rec.get('grossSalary', 0) / (p_rec.get('totalMonthDays', 30) or 30)), 2) if (p_rec and p_rec.get('grossSalary')) else 0.0
+        daily_rate = round(float(p_rec.get('grossSalary', 0) / total_month_days), 2) if (p_rec and p_rec.get('grossSalary') and total_month_days > 0) else 0.0
         late_lop_days = float(p_rec.get('lateLopDays', 0)) if p_rec else 0.0
         late_deduction = float(p_rec.get('lateDeduction', 0)) if p_rec else 0.0
         late_lop_info = p_rec.get('lateLopInfo', {}) if p_rec else {}
 
         if not p_rec:
-            salary_info = profile.get('salaryDetails', {}) or {}
-            basic = float(salary_info.get('basicSalary', 0) or 0)
-            hra = float(salary_info.get('hra', 0) or 0)
-            allowances = float(salary_info.get('allowances', 0) or 0)
-            gross = float(salary_info.get('grossSalary', basic + hra + allowances) or basic)
-            daily_rate = round(gross / 30, 2) if gross > 0 else 0.0
+            sal = compute_salary_components(profile)
+            gross = sal['grossSalary']
+            daily_rate = round(gross / total_month_days, 2) if (gross > 0 and total_month_days > 0) else 0.0
+
+        active_perms = list(db['backend_diagnostics_permissions'].find({
+            'employeeId': emp_id,
+            'status': {'$nin': ['Rejected', 'Cancelled']},
+            '$or': [
+                {'month': month_str},
+                {'date': {'$gte': from_date_str, '$lte': to_date_str}}
+            ]
+        }))
 
         return Response({
             'employeeId': emp_id,
@@ -2659,21 +2688,15 @@ def get_employee_late_events_breakdown(request):
             'department': profile.get('department') or (p_rec.get('department') if p_rec else 'General'),
             'designation': profile.get('designation') or (p_rec.get('designation') if p_rec else 'Employee'),
             'month': month_str,
-            'grossSalary': round(gross, 2),
+            'grossSalary': round(base_gross, 2),
             'dailyRate': round(daily_rate, 2),
             'lateLopDays': late_lop_days,
             'lateDeduction': late_deduction,
             'lateLopInfo': late_lop_info,
             'totalEvents': len(late_events),
             'events': late_events,
-            'permissionsUsed': len(list(db['backend_diagnostics_permissions'].find({
-                'employeeId': emp_id,
-                '$or': [{'month': month_str}, {'date': {'$regex': f'^{month_str}'}}]
-            }))),
-            'permissionsRemaining': max(0, 2 - len(list(db['backend_diagnostics_permissions'].find({
-                'employeeId': emp_id,
-                '$or': [{'month': month_str}, {'date': {'$regex': f'^{month_str}'}}]
-            }))))
+            'permissionsUsed': len(active_perms),
+            'permissionsRemaining': max(0, 2 - len(active_perms))
         }, status=status.HTTP_200_OK)
 
     except Exception as e:
@@ -2729,15 +2752,27 @@ def apply_employee_permission(request):
 
         perm_col = db['backend_diagnostics_permissions']
 
-        # 1. Check if permission already exists for this employee on this date
-        existing_on_date = perm_col.find_one({'employeeId': emp_id, 'date': date_str})
+        # 1. Check if active permission already exists for this employee on this date
+        existing_on_date = perm_col.find_one({
+            'employeeId': emp_id,
+            'date': date_str,
+            'status': {'$nin': ['Rejected', 'Cancelled']}
+        })
         if existing_on_date:
             return Response({'error': f'Permission already granted for {emp_name} on {date_str}. (Max 1 hour per day).'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # 2. Check monthly quota: maximum 2 occasions (2 hours) per month
+        # Resolve 26th-25th hospital cycle for quota & recalculation
+        from employees.views.attendance_management.attendance_approval_views import get_period_dates
+        month_str, from_date_str, to_date_str, _ = get_period_dates(month_str, cycle='hospital')
+
+        # 2. Check monthly quota: maximum 2 occasions (2 hours) per cycle/month
         month_perms = list(perm_col.find({
             'employeeId': emp_id,
-            '$or': [{'month': month_str}, {'date': {'$regex': f'^{month_str}'}}]
+            'status': {'$nin': ['Rejected', 'Cancelled']},
+            '$or': [
+                {'month': month_str},
+                {'date': {'$gte': from_date_str, '$lte': to_date_str}}
+            ]
         }))
         if len(month_perms) >= 2:
             return Response({'error': f'Monthly limit reached: {emp_name} has already used all 2 hours of permission for {month_str}.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -2752,6 +2787,9 @@ def apply_employee_permission(request):
             'date': date_str,
             'durationHours': 1.0,
             'durationMins': 60,
+            'duration_hours': 1.0,
+            'duration_mins': 60,
+            'status': 'Approved',
             'reason': reason,
             'approvedBy': user_name,
             'approvedRole': 'HOD' if is_hod else 'ADMIN',
@@ -2759,11 +2797,13 @@ def apply_employee_permission(request):
         }
         res = perm_col.insert_one(perm_doc)
 
-        # Recalculate attendance metrics with updated permissions
+        # Recalculate attendance metrics with updated permissions using 26th-25th hospital cycle
         metrics, total_month_days = calculate_attendance_metrics_from_roster(
             target_month=month_str,
             employee_ids=[emp_id],
-            treat_sp_as_present=True
+            treat_sp_as_present=True,
+            from_date=from_date_str,
+            to_date=to_date_str
         )
         emp_metric = metrics.get(emp_id, {})
         new_late_lop = emp_metric.get('late_lop_days', 0.0)
@@ -2775,20 +2815,20 @@ def apply_employee_permission(request):
         updated_deduction = 0.0
         if p_rec:
             gross = float(p_rec.get('grossSalary', 0) or 0)
-            daily_gross = (gross / total_month_days) if (total_month_days > 0 and gross > 0) else 0.0
+            m_days = int(p_rec.get('totalMonthDays', total_month_days) or total_month_days or 30)
+            daily_gross = (gross / m_days) if (m_days > 0 and gross > 0) else 0.0
             updated_deduction = round(daily_gross * new_late_lop, 2)
             absent_lop = float(p_rec.get('absentLopDays', 0) or 0)
-            total_lop = absent_lop + new_late_lop
-            lop_ded = round(daily_gross * total_lop, 2)
+            total_lop = round(absent_lop + new_late_lop, 2)
+            absent_lop_ded = round(daily_gross * absent_lop, 2)
 
-            pf = float(p_rec.get('pfDeduction', 0) or 0)
-            esi = float(p_rec.get('esiDeduction', 0) or 0)
-            pt = float(p_rec.get('professionalTax', 0) or 0)
-            manual_ded = float(p_rec.get('manualDeduction', 0) or 0)
-            other_ded = float(p_rec.get('otherDeductions', 0) or 0)
-
-            total_deductions = round(pf + esi + pt + lop_ded + manual_ded + other_ded, 2)
-            net_salary = round(max(0.0, gross - total_deductions), 2)
+            p_rec['lateLopDays'] = new_late_lop
+            p_rec['lateDeduction'] = updated_deduction
+            p_rec['lateEventsList'] = new_events
+            p_rec['lateLopInfo'] = emp_metric.get('late_lop_info', {})
+            p_rec['lopDays'] = total_lop
+            p_rec['lopDeduction'] = absent_lop_ded
+            total_deductions, net_salary = recalculate_payroll_totals(p_rec)
 
             payroll_col.update_one(
                 {'_id': p_rec['_id']},
@@ -2798,7 +2838,7 @@ def apply_employee_permission(request):
                     'lateEventsList': new_events,
                     'lateLopInfo': emp_metric.get('late_lop_info', {}),
                     'lopDays': total_lop,
-                    'lopDeduction': lop_ded,
+                    'lopDeduction': absent_lop_ded,
                     'totalDeductions': total_deductions,
                     'netSalary': net_salary,
                     'hasHodEdits': True if is_hod else p_rec.get('hasHodEdits', False),
@@ -2841,11 +2881,16 @@ def revoke_employee_permission(request):
         perm_col = db['backend_diagnostics_permissions']
         del_res = perm_col.delete_one({'employeeId': emp_id, 'date': date_str})
 
-        # Recalculate attendance metrics without that permission
+        from employees.views.attendance_management.attendance_approval_views import get_period_dates
+        month_str, from_date_str, to_date_str, _ = get_period_dates(month_str, cycle='hospital')
+
+        # Recalculate attendance metrics without that permission using 26th-25th hospital cycle
         metrics, total_month_days = calculate_attendance_metrics_from_roster(
             target_month=month_str,
             employee_ids=[emp_id],
-            treat_sp_as_present=True
+            treat_sp_as_present=True,
+            from_date=from_date_str,
+            to_date=to_date_str
         )
         emp_metric = metrics.get(emp_id, {})
         new_late_lop = emp_metric.get('late_lop_days', 0.0)
@@ -2856,20 +2901,20 @@ def revoke_employee_permission(request):
         updated_deduction = 0.0
         if p_rec:
             gross = float(p_rec.get('grossSalary', 0) or 0)
-            daily_gross = (gross / total_month_days) if (total_month_days > 0 and gross > 0) else 0.0
+            m_days = int(p_rec.get('totalMonthDays', total_month_days) or total_month_days or 30)
+            daily_gross = (gross / m_days) if (m_days > 0 and gross > 0) else 0.0
             updated_deduction = round(daily_gross * new_late_lop, 2)
             absent_lop = float(p_rec.get('absentLopDays', 0) or 0)
-            total_lop = absent_lop + new_late_lop
-            lop_ded = round(daily_gross * total_lop, 2)
+            total_lop = round(absent_lop + new_late_lop, 2)
+            absent_lop_ded = round(daily_gross * absent_lop, 2)
 
-            pf = float(p_rec.get('pfDeduction', 0) or 0)
-            esi = float(p_rec.get('esiDeduction', 0) or 0)
-            pt = float(p_rec.get('professionalTax', 0) or 0)
-            manual_ded = float(p_rec.get('manualDeduction', 0) or 0)
-            other_ded = float(p_rec.get('otherDeductions', 0) or 0)
-
-            total_deductions = round(pf + esi + pt + lop_ded + manual_ded + other_ded, 2)
-            net_salary = round(max(0.0, gross - total_deductions), 2)
+            p_rec['lateLopDays'] = new_late_lop
+            p_rec['lateDeduction'] = updated_deduction
+            p_rec['lateEventsList'] = new_events
+            p_rec['lateLopInfo'] = emp_metric.get('late_lop_info', {})
+            p_rec['lopDays'] = total_lop
+            p_rec['lopDeduction'] = absent_lop_ded
+            total_deductions, net_salary = recalculate_payroll_totals(p_rec)
 
             payroll_col.update_one(
                 {'_id': p_rec['_id']},
@@ -2879,7 +2924,7 @@ def revoke_employee_permission(request):
                     'lateEventsList': new_events,
                     'lateLopInfo': emp_metric.get('late_lop_info', {}),
                     'lopDays': total_lop,
-                    'lopDeduction': lop_ded,
+                    'lopDeduction': absent_lop_ded,
                     'totalDeductions': total_deductions,
                     'netSalary': net_salary,
                     'updatedAt': datetime.utcnow()
@@ -2888,7 +2933,11 @@ def revoke_employee_permission(request):
 
         month_perms = list(perm_col.find({
             'employeeId': emp_id,
-            '$or': [{'month': month_str}, {'date': {'$regex': f'^{month_str}'}}]
+            'status': {'$nin': ['Rejected', 'Cancelled']},
+            '$or': [
+                {'month': month_str},
+                {'date': {'$gte': from_date_str, '$lte': to_date_str}}
+            ]
         }))
 
         return Response({
@@ -2921,13 +2970,19 @@ def get_employee_monthly_permissions(request):
 
         db = get_mongo_db()
         perm_col = db['backend_diagnostics_permissions']
+        from employees.views.attendance_management.attendance_approval_views import get_period_dates
+        month_str, from_date_str, to_date_str, _ = get_period_dates(month_str, cycle='hospital')
         perms = list(perm_col.find({
             'employeeId': emp_id,
-            '$or': [{'month': month_str}, {'date': {'$regex': f'^{month_str}'}}]
+            'status': {'$nin': ['Rejected', 'Cancelled']},
+            '$or': [
+                {'month': month_str},
+                {'date': {'$gte': from_date_str, '$lte': to_date_str}}
+            ]
         }))
 
         perm_count = len(perms)
-        perm_hours = sum(float(p.get('durationHours', 1.0)) for p in perms)
+        perm_hours = sum(float(p.get('durationHours') or p.get('duration_hours') or 1.0) for p in perms)
 
         return Response({
             'employeeId': emp_id,
@@ -2999,15 +3054,8 @@ def manual_deduction_action(request):
             payroll_col.insert_one(p_rec)
             p_rec = payroll_col.find_one({'month': month_str, 'employeeId': emp_id})
 
-        gross = float(p_rec.get('grossSalary', 0) or 0)
-        lop_ded = float(p_rec.get('lopDeduction', 0) or 0)
-        pf = float(p_rec.get('pfDeduction', 0) or 0)
-        esi = float(p_rec.get('esiDeduction', 0) or 0)
-        pt = float(p_rec.get('professionalTax', 0) or 0)
-        other_ded = float(p_rec.get('otherDeductions', 0) or 0)
-
-        total_deductions = round(pf + esi + pt + lop_ded + amount + other_ded, 2)
-        net_salary = round(max(0.0, gross - total_deductions), 2)
+        p_rec['manualDeduction'] = amount
+        total_deductions, net_salary = recalculate_payroll_totals(p_rec)
 
         payroll_col.update_one(
             {'_id': p_rec['_id']},
