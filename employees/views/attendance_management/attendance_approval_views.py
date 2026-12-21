@@ -129,8 +129,8 @@ def get_attendance_approval_summary(request):
         exist_query = {'$or': [{'month': target_month}, {'periodKey': period_key}]}
         existing_approvals = {r.get('department'): r for r in approval_col.find(exist_query) if r.get('department')}
 
-        # Regularization map for month
-        reg_records = list(reg_col.find({'month': target_month}))
+        # Regularization map for month / period
+        reg_records = list(reg_col.find({'$or': [{'month': target_month}, {'periodKey': period_key}]}))
         reg_map = {str(r.get('employeeId')): r for r in reg_records if r.get('employeeId')}
 
         department_summaries = []
@@ -154,7 +154,7 @@ def get_attendance_approval_summary(request):
 
             dept_reg_count = sum(1 for eid in emp_ids if eid in reg_map)
 
-            if existing_rec and not recalculate:
+            if existing_rec and existing_rec.get('status') in ['HOD_Approved', 'Admin_Approved'] and not recalculate:
                 # Use stored record
                 rec_status = existing_rec.get('status', 'Draft')
                 department_summaries.append({
@@ -362,8 +362,11 @@ def get_department_staff_attendance_summary(request):
                 desig_map[str(c).strip()] = str(n).strip()
                 desig_map[str(n).strip()] = str(n).strip()
 
-        # Fetch regularizations for this department/month
-        reg_records = list(reg_col.find({'month': target_month, 'department': dept_input}))
+        # Fetch regularizations for this period/employees (department-agnostic match to avoid casing/code drift)
+        reg_records = list(reg_col.find({
+            '$or': [{'month': target_month}, {'periodKey': period_key}],
+            'employeeId': {'$in': emp_ids}
+        }))
         reg_map = {str(r.get('employeeId')): r for r in reg_records if r.get('employeeId')}
 
         staff_list = []
@@ -610,7 +613,10 @@ def recompute_department_attendance_totals(dept_name, month, from_str, to_str, p
             to_date=to_str
         )
 
-        reg_records = list(reg_col.find({'month': month, 'department': dept_name}))
+        reg_records = list(reg_col.find({
+            '$or': [{'month': month}, {'periodKey': period_key}],
+            'employeeId': {'$in': emp_ids}
+        }))
         reg_map = {str(r.get('employeeId')): r for r in reg_records if r.get('employeeId')}
 
         tot_pres = 0.0
@@ -836,8 +842,8 @@ def department_attendance_action(request):
 
 def sync_department_payroll_from_attendance(department, month, from_date_str, to_date_str, editor_label):
     """
-    Syncs verified attendance (including any employee regularizations) directly into
-    backend_diagnostics_payroll records for this department.
+    Syncs verified attendance (including any employee regularizations and approved 1h permissions)
+    directly into backend_diagnostics_payroll using the unified build_employee_payroll_doc helper.
     Marks departmentStatus: 'Admin_Approved' in payroll so HR/Admin can disburse salary.
     """
     try:
@@ -846,7 +852,10 @@ def sync_department_payroll_from_attendance(department, month, from_date_str, to
         profiles_col = db['backend_diagnostics_profile']
         reg_col = db['backend_diagnostics_attendance_regularization']
         from employees.views.common.utils import get_inactive_employee_ids, resolve_department_filter
-        from employees.views.payroll.payroll_views import calculate_attendance_metrics_from_roster
+        from employees.views.payroll.payroll_views import (
+            calculate_attendance_metrics_from_roster,
+            build_employee_payroll_doc,
+        )
 
         inactive_ids = get_inactive_employee_ids()
         dept_ctx = resolve_department_filter(department)
@@ -879,67 +888,21 @@ def sync_department_payroll_from_attendance(department, month, from_date_str, to
             to_date=to_date_str
         )
 
-        reg_records = list(reg_col.find({'month': month, 'department': department}))
+        period_key = f"{from_date_str}_{to_date_str}"
+        reg_records = list(reg_col.find({
+            '$or': [{'month': month}, {'periodKey': period_key}],
+            'employeeId': {'$in': emp_ids}
+        }))
         reg_map = {str(r.get('employeeId')): r for r in reg_records if r.get('employeeId')}
 
-        now_iso = datetime.utcnow().isoformat()
-        period_key = f"{from_date_str}_{to_date_str}"
+        now_ts = datetime.utcnow()
+        now_iso = now_ts.isoformat()
         synced_count = 0
 
-        for prof in dept_profiles:
+        for idx, prof in enumerate(dept_profiles, 1):
             eid = str(prof.get('employeeId', '')).strip()
-            name = prof.get('name') or prof.get('employee_name') or f"Employee {eid}"
-            desig = prof.get('designation') or ''
             dept_name = prof.get('department') or department
 
-            salary_info = prof.get('salaryDetails', {}) or {}
-            bank_info = prof.get('bankDetails', {}) or {}
-
-            def parse_num(val, default=0.0):
-                if val is None:
-                    return default
-                if isinstance(val, (int, float)):
-                    return float(val)
-                s = str(val).strip().replace(',', '')
-                if not s:
-                    return default
-                try:
-                    return float(s)
-                except Exception:
-                    return default
-
-            basic = parse_num(salary_info.get('basicSalary'))
-            hra = parse_num(salary_info.get('hra'))
-            allowances = parse_num(salary_info.get('otherAllowances') or salary_info.get('allowances'))
-            gross = basic + hra + allowances
-
-            # Attendance metrics (applying regularization if present)
-            m = attendance_map.get(eid, {})
-            pres = float(m.get('present_days', 0) or 0)
-            lop = float(m.get('lop_days', 0) or 0)
-            sp = int(m.get('sp_days', 0) or 0)
-            late_lop = float(m.get('late_lop_days', 0) or 0)
-
-            reg = reg_map.get(eid)
-            if reg:
-                pres = float(reg.get('regularizedPresentDays', pres))
-                lop = float(reg.get('regularizedLopDays', lop))
-                sp = int(reg.get('regularizedSpDays', sp))
-
-            # LOP deduction
-            daily_gross = (gross / total_month_days) if total_month_days > 0 else 0.0
-            lop_ded = round(daily_gross * lop, 2)
-            late_ded = round(daily_gross * late_lop, 2)
-
-            pf = parse_num(salary_info.get('pf'))
-            esi = parse_num(salary_info.get('esi'))
-            pt = parse_num(salary_info.get('professionalTax'))
-            tds = parse_num(salary_info.get('tds'))
-
-            tot_ded = lop_ded + late_ded + pf + esi + pt + tds
-            net = max(0.0, round(gross - tot_ded, 2))
-
-            # Fetch existing payroll record to preserve any admin-entered custom fines / caution deposit / mess
             existing_pay = payroll_col.find_one({
                 '$or': [
                     {'month': month, 'employeeId': eid},
@@ -947,88 +910,33 @@ def sync_department_payroll_from_attendance(department, month, from_date_str, to
                 ]
             })
 
+            pay_doc = build_employee_payroll_doc(
+                profile=prof,
+                att_metric=attendance_map.get(eid),
+                reg_doc=reg_map.get(eid),
+                existing_doc=existing_pay,
+                target_month=month,
+                from_date_str=from_date_str,
+                to_date_str=to_date_str,
+                period_key=period_key,
+                total_month_days=total_month_days,
+                clean_dept=dept_name,
+                s_no=existing_pay.get('s_no', idx) if existing_pay else idx,
+                now_ts=now_ts,
+                preserve_manual_late=False,
+            )
+            pay_doc['departmentStatus'] = 'Admin_Approved'
+            pay_doc['adminApprovedBy'] = editor_label
+            pay_doc['adminApprovedAt'] = now_iso
+            pay_doc['attendanceLocked'] = True
+
             if existing_pay:
-                # Update attendance and lock status
-                fines = float(existing_pay.get('fines', 0) or 0)
-                other_ded = float(existing_pay.get('otherDeductions', 0) or 0)
-                mess = float(existing_pay.get('messEb', 0) or 0)
-                caution = float(existing_pay.get('cautionDeposit', 0) or 0)
-                uniform = float(existing_pay.get('uniformId', 0) or 0)
-                vaccine = float(existing_pay.get('vaccineDeduction', 0) or 0)
-
-                tot_ded = lop_ded + late_ded + pf + esi + pt + tds + fines + other_ded + mess + caution + uniform + vaccine
-                net = max(0.0, round(gross - tot_ded, 2))
-
                 payroll_col.update_one(
                     {'_id': existing_pay['_id']},
-                    {
-                        '$set': {
-                            'totalMonthDays': total_month_days,
-                            'presentDays': round(pres, 1),
-                            'lopDays': round(lop, 1),
-                            'spDays': sp,
-                            'lopDeduction': lop_ded,
-                            'lateDeduction': late_ded,
-                            'totalDeductions': round(tot_ded, 2),
-                            'netSalary': net,
-                            'departmentStatus': 'Admin_Approved',
-                            'adminApprovedBy': editor_label,
-                            'adminApprovedAt': now_iso,
-                            'attendanceLocked': True,
-                            'updated_at': datetime.utcnow()
-                        }
-                    }
+                    {'$set': pay_doc}
                 )
             else:
-                new_doc = {
-                    'month': month,
-                    'fromDate': from_date_str,
-                    'toDate': to_date_str,
-                    'periodKey': period_key,
-                    'employeeId': eid,
-                    'employeeName': name,
-                    'department': dept_name,
-                    'designation': desig,
-                    'bankName': bank_info.get('bankName', ''),
-                    'accountNumber': bank_info.get('accountNumber', ''),
-                    'ifscCode': bank_info.get('ifscCode', ''),
-                    'panNumber': bank_info.get('panNumber', ''),
-                    'basicSalary': basic,
-                    'hra': hra,
-                    'allowances': allowances,
-                    'clEncashment': 0.0,
-                    'incentives': 0.0,
-                    'grossSalary': round(gross, 2),
-                    'totalMonthDays': total_month_days,
-                    'presentDays': round(pres, 1),
-                    'lopDays': round(lop, 1),
-                    'spDays': sp,
-                    'lopDeduction': lop_ded,
-                    'lateDeduction': late_ded,
-                    'pf': pf,
-                    'esi': esi,
-                    'professionalTax': pt,
-                    'tdsDeduction': tds,
-                    'messEb': 0.0,
-                    'cautionDeposit': 0.0,
-                    'uniformId': 0.0,
-                    'vaccineDeduction': 0.0,
-                    'fines': 0.0,
-                    'fineRemarks': '',
-                    'otherDeductions': 0.0,
-                    'otherDeductionsRemarks': '',
-                    'totalDeductions': round(tot_ded, 2),
-                    'netSalary': net,
-                    'paymentMode': 'Bank Transfer',
-                    'status': 'Draft',
-                    'departmentStatus': 'Admin_Approved',
-                    'adminApprovedBy': editor_label,
-                    'adminApprovedAt': now_iso,
-                    'attendanceLocked': True,
-                    'created_at': datetime.utcnow(),
-                    'updated_at': datetime.utcnow()
-                }
-                payroll_col.insert_one(new_doc)
+                payroll_col.insert_one(pay_doc)
 
             synced_count += 1
 
