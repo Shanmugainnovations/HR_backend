@@ -9,6 +9,10 @@ from .master_views import (
     addnew_designation,
     update_department,
     update_designation,
+    get_data_organizations,
+    addnew_organization,
+    update_organization,
+    bulk_assign_organization,
 )
 from .birthdays import (
     get_todays_birthdays,

@@ -474,71 +474,105 @@ def parse_payroll_num(val, default=0.0):
 
 def compute_salary_components(profile):
     """
-    Single source of truth for employee salary earnings & statutory deductions
-    from profile['salaryDetails'].
+    Single source of truth for employee joining/fixed salary setup
+    from profile['salaryDetails'] (matching the Green Excel columns).
     """
     salary_info = (profile or {}).get('salaryDetails', {}) or {}
     basic = parse_payroll_num(salary_info.get('basicSalary'))
-    hra = parse_payroll_num(salary_info.get('hra'), round(basic * 0.20, 2) if basic > 0 else 0.0)
+    hra = parse_payroll_num(salary_info.get('hra'), 0.0)
     allowances = parse_payroll_num(
         salary_info.get('allowances') if salary_info.get('allowances') is not None else salary_info.get('otherAllowances'),
-        round(basic * 0.10, 2) if basic > 0 else 0.0
+        0.0
     )
-    gross = parse_payroll_num(salary_info.get('grossSalary'), basic + hra + allowances)
-    if gross == 0.0:
-        gross = basic
+    sum_components = round(basic + hra + allowances, 2)
+    fixed_gross = sum_components if sum_components > 0 else parse_payroll_num(salary_info.get('grossSalary'))
 
-    # Statutory Contributions (New EPFO Rules: Wage ceiling ₹25,000, Max PF ₹3,000)
-    pf_val = parse_payroll_num(salary_info.get('pfEmployee'))
-    if pf_val == 0.0 and basic > 0 and salary_info.get('pfApplicable', True):
-        pf_val = 3000.0 if basic >= 25000 else round(basic * 0.12, 2)
+    pf_applicable = bool(salary_info.get('pfApplicable', False))
+    if pf_applicable:
+        fixed_pf_wage = parse_payroll_num(salary_info.get('fixedPfWage'))
+        if fixed_pf_wage == 0.0 and basic > 0:
+            fixed_pf_wage = min(basic, 25000.0)
+    else:
+        fixed_pf_wage = 0.0
 
-    esi_val = round(gross * 0.0075, 2) if (gross <= 21000 and gross > 0 and salary_info.get('esiApplicable', True)) else 0.0
-    pt_val = parse_payroll_num(salary_info.get('professionalTax'), 0.0)
+    # ESI Eligibility based on Basic & DA <= 21,000 (unless explicitly overridden)
+    if 'esiApplicable' in salary_info and salary_info.get('esiApplicable') is not None:
+        esi_applicable = bool(salary_info.get('esiApplicable'))
+    else:
+        esi_applicable = (basic > 0 and basic <= 21000.0)
+
+    if esi_applicable:
+        fixed_esi_wage = parse_payroll_num(salary_info.get('fixedEsiWage'))
+        if fixed_esi_wage == 0.0 and basic > 0:
+            fixed_esi_wage = basic
+    else:
+        fixed_esi_wage = 0.0
+
+    raw_pt = salary_info.get('professionalTax')
+    pt_val = parse_payroll_num(raw_pt, 208.0) if (raw_pt is not None and str(raw_pt).strip() != '') else 208.0
     tds_val = parse_payroll_num(salary_info.get('tds') if salary_info.get('tds') is not None else salary_info.get('tdsDeduction'), 0.0)
+    hostel_applicable = bool(salary_info.get('hostelApplicable', False))
+
+    pf_ee_fixed = float(round(fixed_pf_wage * 0.12)) if pf_applicable else 0.0
+    esi_ee_fixed = float(round(fixed_esi_wage * 0.0075)) if esi_applicable else 0.0
 
     return {
         'basicSalary': round(basic, 2),
         'hra': round(hra, 2),
         'allowances': round(allowances, 2),
-        'grossSalary': round(gross, 2),
-        'pf': round(pf_val, 2),
-        'esi': round(esi_val, 2),
+        'grossSalary': round(fixed_gross, 2),
+        'pfApplicable': pf_applicable,
+        'fixedPfWage': round(fixed_pf_wage, 2),
+        'pf': pf_ee_fixed,
+        'pfEmployer': pf_ee_fixed,
+        'esiApplicable': esi_applicable,
+        'fixedEsiWage': round(fixed_esi_wage, 2),
+        'esi': esi_ee_fixed,
+        'esiEmployer': float(round(fixed_esi_wage * 0.0325)) if esi_applicable else 0.0,
         'professionalTax': round(pt_val, 2),
         'tdsDeduction': round(tds_val, 2),
+        'hostelApplicable': hostel_applicable,
     }
 
 
 def recalculate_payroll_totals(doc):
     """
-    Single source of truth for totalDeductions and netSalary on any payroll document.
-    Ensures lopDeduction (absent LOP), lateDeduction (late LOP), statutory deductions,
-    manualDeduction, fines, otherDeductions, clEncashment, and incentives all tally.
+    Single source of truth for variable allowances, fixed deductions, variable deductions,
+    totalDeductions, and netSalary on any payroll document:
+      Net Salary = Earned Gross + Total Variable Allowance - Total Fixed Deductions - Total Variable Deductions
     """
-    gross = parse_payroll_num(doc.get('grossSalary'))
-    cl_encash = parse_payroll_num(doc.get('clEncashment'))
+    earned_gross = parse_payroll_num(
+        doc.get('earnedGrossSalary') if doc.get('earnedGrossSalary') is not None else doc.get('grossSalary')
+    )
+    ot = parse_payroll_num(doc.get('overtimeAllowance'))
+    special = parse_payroll_num(doc.get('specialAllowance'))
     incentives = parse_payroll_num(doc.get('incentives'))
-    total_earnings = gross + cl_encash + incentives
+    arrear = parse_payroll_num(doc.get('arrear'))
+    cl_encash = parse_payroll_num(doc.get('clEncashment'))
+    tot_var_allow = round(ot + special + incentives + arrear + cl_encash, 2)
 
     pf = parse_payroll_num(doc.get('pf') if doc.get('pf') is not None else doc.get('pfDeduction'))
     esi = parse_payroll_num(doc.get('esi') if doc.get('esi') is not None else doc.get('esiDeduction'))
     pt = parse_payroll_num(doc.get('professionalTax'))
-    lop_ded = parse_payroll_num(doc.get('lopDeduction'))
-    late_ded = parse_payroll_num(doc.get('lateDeduction'))
-    tds = parse_payroll_num(doc.get('tdsDeduction'))
-    mess_eb = parse_payroll_num(doc.get('messEb'))
-    caution = parse_payroll_num(doc.get('cautionDeposit'))
+    tot_fixed_ded = round(pf + esi + pt, 2)
+
+    locker = parse_payroll_num(doc.get('lockerKeyDeposit'))
     uniform = parse_payroll_num(doc.get('uniformId'))
+    id_card = parse_payroll_num(doc.get('idCardDeduction'))
+    mess_eb = parse_payroll_num(doc.get('messEb'))
+    other_ded = parse_payroll_num(doc.get('otherDeductions'))
+    tds = parse_payroll_num(doc.get('tdsDeduction'))
+    caution = parse_payroll_num(doc.get('cautionDeposit'))
     vaccine = parse_payroll_num(doc.get('vaccineDeduction'))
     fines = parse_payroll_num(doc.get('fines'))
-    other_ded = parse_payroll_num(doc.get('otherDeductions'))
     manual_ded = parse_payroll_num(doc.get('manualDeduction'))
+    tot_var_ded = round(locker + uniform + id_card + mess_eb + other_ded + tds + caution + vaccine + fines + manual_ded, 2)
 
-    tot_ded = round(
-        pf + esi + pt + lop_ded + late_ded + tds + mess_eb + caution + uniform + vaccine + fines + other_ded + manual_ded,
-        2
-    )
-    net = max(0.0, round(total_earnings - tot_ded, 2))
+    tot_ded = round(tot_fixed_ded + tot_var_ded, 2)
+    net = max(0.0, round(earned_gross + tot_var_allow - tot_ded, 2))
+    doc['totalVariableAllowance'] = tot_var_allow
+    doc['totalFixedDeductions'] = tot_fixed_ded
+    doc['totalVariableDeductions'] = tot_var_ded
     doc['totalDeductions'] = tot_ded
     doc['netSalary'] = net
     return tot_ded, net
@@ -560,8 +594,8 @@ def build_employee_payroll_doc(
     preserve_manual_late=False,
 ):
     """
-    Unified builder for a monthly payroll document used across monthly_payroll_view,
-    populate_month_payroll_if_missing, and sync_department_payroll_from_attendance.
+    Unified builder for a monthly payroll document using actual cycle days (28/30/31)
+    for pro-rata Earned Gross, Earned PF Wage, and Earned ESI Wage.
     """
     now_ts = now_ts or datetime.utcnow()
     emp_id = str(profile.get('employeeId', '')).strip()
@@ -571,10 +605,12 @@ def build_employee_payroll_doc(
     basic = sal['basicSalary']
     hra = sal['hra']
     allowances = sal['allowances']
-    gross = sal['grossSalary']
-    pf_val = sal['pf']
-    esi_val = sal['esi']
-    pt_val = sal['professionalTax']
+    fixed_gross = sal['grossSalary']
+    pf_applicable = sal['pfApplicable']
+    fixed_pf_wage = sal['fixedPfWage']
+    esi_applicable = sal['esiApplicable']
+    fixed_esi_wage = sal['fixedEsiWage']
+    hostel_applicable = sal['hostelApplicable']
 
     att_metric = att_metric or {
         'present_days': 0,
@@ -601,14 +637,36 @@ def build_employee_payroll_doc(
     late_lop_days = float(att_metric.get('late_lop_days', 0.0) or 0)
     total_lop_days = round(absent_lop_days + late_lop_days, 2)
 
-    daily_gross = (gross / total_month_days) if (total_month_days > 0 and gross > 0) else 0.0
+    divisor = float(total_month_days) if total_month_days > 0 else 30.0
+    total_pay_days = max(0.0, round(divisor - absent_lop_days - late_lop_days, 2))
+    if reg_doc:
+        total_pay_days = max(0.0, round(present_days - late_lop_days, 2))
+
+    # Pro-rata Earned Gross, PF Wage, and ESI Wage using actual cycle days (28/30/31)
+    earned_gross = round((fixed_gross / divisor) * total_pay_days, 2) if fixed_gross > 0 else 0.0
+    earned_pf_wage = round((fixed_pf_wage / divisor) * total_pay_days, 2) if (pf_applicable and fixed_pf_wage > 0) else 0.0
+    earned_esi_wage = round((fixed_esi_wage / divisor) * total_pay_days, 2) if (esi_applicable and fixed_esi_wage > 0) else 0.0
+
+    pf_ee = float(round(earned_pf_wage * 0.12)) if pf_applicable else 0.0
+    pf_er = float(round(fixed_pf_wage * 0.12)) if pf_applicable else 0.0
+    esi_ee = float(round(earned_esi_wage * 0.0075)) if esi_applicable else 0.0
+    esi_er = float(round(fixed_esi_wage * 0.0325)) if esi_applicable else 0.0
+
+    daily_gross = (fixed_gross / divisor) if fixed_gross > 0 else 0.0
     absent_lop_ded = round(daily_gross * absent_lop_days, 2) if absent_lop_days > 0 else 0.0
     auto_late_ded = round(daily_gross * late_lop_days, 2) if late_lop_days > 0 else 0.0
 
     ex = existing_doc or {}
     cl_encash = parse_payroll_num(ex.get('clEncashment'))
     incentives = parse_payroll_num(ex.get('incentives'))
+    ot_allow = parse_payroll_num(ex.get('overtimeAllowance'))
+    spec_allow = parse_payroll_num(ex.get('specialAllowance'))
+    arrear = parse_payroll_num(ex.get('arrear'))
     late_ded = parse_payroll_num(ex.get('lateDeduction'), auto_late_ded) if preserve_manual_late else auto_late_ded
+
+    pt_val = parse_payroll_num(ex.get('professionalTax'), sal['professionalTax']) if ex.get('professionalTax') is not None else sal['professionalTax']
+    default_mess = 2500.0 if hostel_applicable else 0.0
+    mess_val = parse_payroll_num(ex.get('messEb'), default_mess) if ex.get('messEb') is not None else default_mess
 
     pay_doc = {
         's_no': s_no,
@@ -620,15 +678,18 @@ def build_employee_payroll_doc(
         'employeeName': profile.get('employeeName') or profile.get('name') or profile.get('employee_name') or f"Employee {emp_id}",
         'department': clean_dept,
         'designation': profile.get('designation', 'Employee'),
+        'organizationUnit': profile.get('organizationUnit') or 'Shanmuga Hospital',
+        'organizationCode': profile.get('organizationCode') or 'ORG001',
         'paymentMode': ex.get('paymentMode') or bank_info.get('paymentMode', 'Bank Transfer'),
         'bankName': bank_info.get('bankName', ''),
         'accountNumber': bank_info.get('accountNumber', ''),
         'ifscCode': bank_info.get('ifscCode', ''),
         'panNumber': bank_info.get('panNumber', ''),
 
-        # Attendance
+        # Attendance & Pay Days
         'totalMonthDays': total_month_days,
         'presentDays': round(present_days, 1),
+        'totalPayDays': total_pay_days,
         'lopDays': total_lop_days,
         'absentLopDays': round(absent_lop_days, 2),
         'lateLopDays': round(late_lop_days, 2),
@@ -638,24 +699,43 @@ def build_employee_payroll_doc(
         'isRegularized': is_reg,
         'regularizationReason': reg_reason,
 
-        # Earnings
+        # Fixed & Earned Earnings
         'basicSalary': basic,
         'hra': hra,
         'allowances': allowances,
-        'clEncashment': cl_encash,
-        'incentives': incentives,
-        'grossSalary': gross,
+        'grossSalary': fixed_gross,
+        'earnedGrossSalary': earned_gross,
 
-        # Deductions
+        # Variable Allowances
+        'overtimeAllowance': ot_allow,
+        'specialAllowance': spec_allow,
+        'incentives': incentives,
+        'arrear': arrear,
+        'clEncashment': cl_encash,
+
+        # PF & ESI (Pro-Rata EE, Fixed ER)
+        'pfApplicable': pf_applicable,
+        'fixedPfWage': fixed_pf_wage,
+        'earnedPfWage': earned_pf_wage,
+        'pf': pf_ee,
+        'pfEmployer': pf_er,
+        'esiApplicable': esi_applicable,
+        'fixedEsiWage': fixed_esi_wage,
+        'earnedEsiWage': earned_esi_wage,
+        'esi': esi_ee,
+        'esiEmployer': esi_er,
+        'professionalTax': pt_val,
+
+        # LOP & Variable Deductions
         'lopDeduction': absent_lop_ded,
         'lateDeduction': late_ded,
-        'pf': pf_val,
-        'esi': esi_val,
-        'professionalTax': pt_val,
-        'tdsDeduction': parse_payroll_num(ex.get('tdsDeduction'), sal['tdsDeduction']),
-        'messEb': parse_payroll_num(ex.get('messEb')),
-        'cautionDeposit': parse_payroll_num(ex.get('cautionDeposit')),
+        'lockerKeyDeposit': parse_payroll_num(ex.get('lockerKeyDeposit')),
         'uniformId': parse_payroll_num(ex.get('uniformId')),
+        'idCardDeduction': parse_payroll_num(ex.get('idCardDeduction')),
+        'hostelApplicable': hostel_applicable,
+        'messEb': mess_val,
+        'tdsDeduction': parse_payroll_num(ex.get('tdsDeduction'), sal['tdsDeduction']),
+        'cautionDeposit': parse_payroll_num(ex.get('cautionDeposit')),
         'vaccineDeduction': parse_payroll_num(ex.get('vaccineDeduction')),
         'fines': parse_payroll_num(ex.get('fines')),
         'fineRemarks': ex.get('fineRemarks', ''),
@@ -770,7 +850,17 @@ def monthly_payroll_view(request):
                 existing_records = []
 
         department_filter = request.GET.get('department') or request.data.get('department')
+        org_filter = str(request.GET.get('organizationUnit') or request.data.get('organizationUnit') or '').strip()
         dept_ctx = resolve_department_filter(department_filter)
+
+        def _org_matches(doc_org):
+            if not org_filter or org_filter == 'All':
+                return True
+            val = str(doc_org or 'Shanmuga Hospital').strip()
+            return val.lower() == org_filter.lower()
+
+        if org_filter and org_filter != 'All':
+            existing_records = [r for r in existing_records if _org_matches(r.get('organizationUnit'))]
 
         # Build Department Summary across all existing records
         departments_summary = {}
@@ -909,7 +999,10 @@ def monthly_payroll_view(request):
         profile_query = {}
         if dept_ctx['is_filtered']:
             profile_query = dict(dept_ctx['mongo_query'])
-        all_profiles = [p for p in profiles_col.find(profile_query) if str(p.get('employeeId', '')).strip() not in inactive_ids]
+        all_profiles = [
+            p for p in profiles_col.find(profile_query)
+            if str(p.get('employeeId', '')).strip() not in inactive_ids and _org_matches(p.get('organizationUnit'))
+        ]
         new_records = []
         now_ts = datetime.utcnow()
         
@@ -1250,9 +1343,47 @@ def update_payroll_entry(request):
                 'error': 'Remarks are mandatory when adding other deductions.'
             }, status=status.HTTP_400_BAD_REQUEST)
         
+        # Variable Allowances
+        ot_allow = parse_payroll_num(data.get('overtimeAllowance', existing.get('overtimeAllowance', 0)))
+        spec_allow = parse_payroll_num(data.get('specialAllowance', existing.get('specialAllowance', 0)))
+        arrear = parse_payroll_num(data.get('arrear', existing.get('arrear', 0)))
+
+        # Variable Deductions
+        locker = parse_payroll_num(data.get('lockerKeyDeposit', existing.get('lockerKeyDeposit', 0)))
+        id_card = parse_payroll_num(data.get('idCardDeduction', existing.get('idCardDeduction', 0)))
         manual_ded = parse_payroll_num(data.get('manualDeduction', existing.get('manualDeduction', 0)))
-        tot_ded = (lop_ded + late_ded + pf + esi + pt + tds + mess_eb + caution + uniform + vaccine + fines + other_ded + manual_ded)
-        net = max(0.0, gross - tot_ded)
+
+        earned_gross = parse_payroll_num(data.get('earnedGrossSalary', existing.get('earnedGrossSalary', base_gross)))
+        if total_m_days > 0 and base_gross > 0 and 'lopDays' in data and 'earnedGrossSalary' not in data:
+            pay_days = max(0.0, float(total_m_days) - lop_days)
+            earned_gross = round((base_gross / float(total_m_days)) * pay_days, 2)
+
+        temp_doc = {
+            'earnedGrossSalary': earned_gross,
+            'grossSalary': round(base_gross, 2),
+            'overtimeAllowance': ot_allow,
+            'specialAllowance': spec_allow,
+            'incentives': incentives,
+            'arrear': arrear,
+            'clEncashment': cl_encash,
+            'pf': pf,
+            'esi': esi,
+            'professionalTax': pt,
+            'lockerKeyDeposit': locker,
+            'uniformId': uniform,
+            'idCardDeduction': id_card,
+            'messEb': mess_eb,
+            'otherDeductions': other_ded,
+            'tdsDeduction': tds,
+            'cautionDeposit': caution,
+            'vaccineDeduction': vaccine,
+            'fines': fines,
+            'manualDeduction': manual_ded,
+        }
+        tot_ded, net = recalculate_payroll_totals(temp_doc)
+        tot_var_allow = temp_doc['totalVariableAllowance']
+        tot_fixed_ded = temp_doc['totalFixedDeductions']
+        tot_var_ded = temp_doc['totalVariableDeductions']
 
         pay_mode = data.get('paymentMode', existing.get('paymentMode', 'Bank Transfer'))
         
@@ -1260,9 +1391,14 @@ def update_payroll_entry(request):
             'basicSalary': basic,
             'hra': hra,
             'allowances': allowances,
-            'clEncashment': cl_encash,
-            'incentives': incentives,
             'grossSalary': round(base_gross, 2),
+            'earnedGrossSalary': round(earned_gross, 2),
+            'overtimeAllowance': round(ot_allow, 2),
+            'specialAllowance': round(spec_allow, 2),
+            'incentives': round(incentives, 2),
+            'arrear': round(arrear, 2),
+            'clEncashment': round(cl_encash, 2),
+            'totalVariableAllowance': round(tot_var_allow, 2),
             
             'presentDays': pres_days,
             'lopDays': lop_days,
@@ -1272,15 +1408,19 @@ def update_payroll_entry(request):
             'pf': round(pf, 2),
             'esi': round(esi, 2),
             'professionalTax': round(pt, 2),
+            'totalFixedDeductions': round(tot_fixed_ded, 2),
+            'lockerKeyDeposit': round(locker, 2),
+            'uniformId': round(uniform, 2),
+            'idCardDeduction': round(id_card, 2),
             'tdsDeduction': round(tds, 2),
             'messEb': round(mess_eb, 2),
             'cautionDeposit': round(caution, 2),
-            'uniformId': round(uniform, 2),
             'vaccineDeduction': round(vaccine, 2),
             'fines': round(fines, 2),
             'fineRemarks': fine_remarks,
             'otherDeductions': round(other_ded, 2),
             'otherDeductionsRemarks': other_ded_remarks,
+            'totalVariableDeductions': round(tot_var_ded, 2),
             'totalDeductions': round(tot_ded, 2),
             
             'netSalary': round(net, 2),
@@ -1414,10 +1554,13 @@ def approve_monthly_payroll(request):
         payroll_col = db['backend_diagnostics_payroll']
         month = request.data.get('month') or datetime.now().strftime('%Y-%m')
         dept_filter = request.data.get('department')
+        org_filter = str(request.data.get('organizationUnit') or '').strip()
 
         update_query = {'month': month}
         if dept_filter and dept_filter != 'All':
             update_query['department'] = dept_filter
+        if org_filter and org_filter != 'All':
+            update_query['organizationUnit'] = {'$regex': f"^{re.escape(org_filter)}$", '$options': 'i'}
 
         res = payroll_col.update_many(
             update_query,
@@ -1790,7 +1933,8 @@ def purge_draft_payrolls(request):
         if not month:
             return Response({'error': 'Month parameter (YYYY-MM) is required'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Strictly only delete Draft status records for the target month
+        # Strictly only delete Draft status records for the target month (optionally scoped to organizationUnit)
+        org_filter = str(request.data.get('organizationUnit') or request.GET.get('organizationUnit') or '').strip()
         delete_query = {
             'month': month,
             '$or': [
@@ -1803,6 +1947,8 @@ def purge_draft_payrolls(request):
                 {'departmentStatus': None}
             ]
         }
+        if org_filter and org_filter != 'All':
+            delete_query['organizationUnit'] = {'$regex': f"^{re.escape(org_filter)}$", '$options': 'i'}
         res = payroll_col.delete_many(delete_query)
 
         return Response({
@@ -1831,10 +1977,14 @@ def export_bank_transfer_sheet(request):
         db = get_mongo_db()
         payroll_col = db['backend_diagnostics_payroll']
         month = request.GET.get('month') or datetime.now().strftime('%Y-%m')
+        org_filter = str(request.GET.get('organizationUnit') or '').strip()
         
         from employees.views.common.utils import get_inactive_employee_ids
         inactive_ids = get_inactive_employee_ids()
-        records = [r for r in payroll_col.find({'month': month}) if str(r.get('employeeId', '')).strip() not in inactive_ids]
+        q = {'month': month}
+        if org_filter and org_filter != 'All':
+            q['organizationUnit'] = {'$regex': f"^{re.escape(org_filter)}$", '$options': 'i'}
+        records = [r for r in payroll_col.find(q) if str(r.get('employeeId', '')).strip() not in inactive_ids]
         if not records:
             return Response({'error': f'No payroll records found for {month}'}, status=status.HTTP_404_NOT_FOUND)
             
@@ -1883,13 +2033,20 @@ def export_pf_ecr(request):
         payroll_col = db['backend_diagnostics_payroll']
         profiles_col = db['backend_diagnostics_profile']
         month = request.GET.get('month') or datetime.now().strftime('%Y-%m')
+        org_filter = str(request.GET.get('organizationUnit') or '').strip()
         
         from employees.views.common.utils import get_inactive_employee_ids
         inactive_ids = get_inactive_employee_ids()
 
-        records = list(payroll_col.find({'month': month, 'pf': {'$gt': 0}}))
+        q_pf = {'month': month, 'pf': {'$gt': 0}}
+        if org_filter and org_filter != 'All':
+            q_pf['organizationUnit'] = {'$regex': f"^{re.escape(org_filter)}$", '$options': 'i'}
+        records = list(payroll_col.find(q_pf))
         if not records:
-            records = list(payroll_col.find({'month': month}))
+            q_all = {'month': month}
+            if org_filter and org_filter != 'All':
+                q_all['organizationUnit'] = {'$regex': f"^{re.escape(org_filter)}$", '$options': 'i'}
+            records = list(payroll_col.find(q_all))
         records = [r for r in records if str(r.get('employeeId', '')).strip() not in inactive_ids]
             
         if not records:
@@ -1966,13 +2123,20 @@ def export_esi_return(request):
         payroll_col = db['backend_diagnostics_payroll']
         profiles_col = db['backend_diagnostics_profile']
         month = request.GET.get('month') or datetime.now().strftime('%Y-%m')
+        org_filter = str(request.GET.get('organizationUnit') or '').strip()
         
         from employees.views.common.utils import get_inactive_employee_ids
         inactive_ids = get_inactive_employee_ids()
 
-        records = list(payroll_col.find({'month': month, 'esi': {'$gt': 0}}))
+        q_esi = {'month': month, 'esi': {'$gt': 0}}
+        if org_filter and org_filter != 'All':
+            q_esi['organizationUnit'] = {'$regex': f"^{re.escape(org_filter)}$", '$options': 'i'}
+        records = list(payroll_col.find(q_esi))
         if not records:
-            records = list(payroll_col.find({'month': month, 'grossSalary': {'$lte': 21000, '$gt': 0}}))
+            q_esi_fb = {'month': month, 'grossSalary': {'$lte': 21000, '$gt': 0}}
+            if org_filter and org_filter != 'All':
+                q_esi_fb['organizationUnit'] = {'$regex': f"^{re.escape(org_filter)}$", '$options': 'i'}
+            records = list(payroll_col.find(q_esi_fb))
         records = [r for r in records if str(r.get('employeeId', '')).strip() not in inactive_ids]
             
         if not records:
@@ -2049,6 +2213,7 @@ def export_payroll_csv(request):
         from_date = request.GET.get('fromDate') or request.GET.get('from_date')
         to_date = request.GET.get('toDate') or request.GET.get('to_date')
         department = request.GET.get('department')
+        org_filter = str(request.GET.get('organizationUnit') or '').strip()
         
         query = {'month': month}
         if from_date and to_date:
@@ -2062,6 +2227,9 @@ def export_payroll_csv(request):
             dept_ctx = resolve_department_filter(department)
             if dept_ctx['is_filtered']:
                 query.update(dept_ctx['mongo_query'])
+
+        if org_filter and org_filter != 'All':
+            query['organizationUnit'] = {'$regex': f"^{re.escape(org_filter)}$", '$options': 'i'}
 
         inactive_ids = get_inactive_employee_ids()
         records = [r for r in payroll_col.find(query).sort([('department', 1), ('employeeName', 1)]) if str(r.get('employeeId', '')).strip() not in inactive_ids]
@@ -2821,7 +2989,21 @@ def apply_employee_permission(request):
             absent_lop = float(p_rec.get('absentLopDays', 0) or 0)
             total_lop = round(absent_lop + new_late_lop, 2)
             absent_lop_ded = round(daily_gross * absent_lop, 2)
+            total_pay_days = max(0.0, round(float(m_days) - total_lop, 2))
+            earned_gross = round((gross / float(m_days)) * total_pay_days, 2) if (m_days > 0 and gross > 0) else 0.0
+            fixed_pf_wage = float(p_rec.get('fixedPfWage', 0) or 0)
+            earned_pf_wage = round((fixed_pf_wage / float(m_days)) * total_pay_days, 2) if (m_days > 0 and p_rec.get('pfApplicable') and fixed_pf_wage > 0) else 0.0
+            pf_ee = float(round(earned_pf_wage * 0.12)) if p_rec.get('pfApplicable') else float(p_rec.get('pf', 0) or 0)
+            fixed_esi_wage = float(p_rec.get('fixedEsiWage', 0) or 0)
+            earned_esi_wage = round((fixed_esi_wage / float(m_days)) * total_pay_days, 2) if (m_days > 0 and p_rec.get('esiApplicable') and fixed_esi_wage > 0) else 0.0
+            esi_ee = float(round(earned_esi_wage * 0.0075)) if p_rec.get('esiApplicable') else float(p_rec.get('esi', 0) or 0)
 
+            p_rec['totalPayDays'] = total_pay_days
+            p_rec['earnedGrossSalary'] = earned_gross
+            p_rec['earnedPfWage'] = earned_pf_wage
+            p_rec['pf'] = pf_ee
+            p_rec['earnedEsiWage'] = earned_esi_wage
+            p_rec['esi'] = esi_ee
             p_rec['lateLopDays'] = new_late_lop
             p_rec['lateDeduction'] = updated_deduction
             p_rec['lateEventsList'] = new_events
@@ -2833,12 +3015,20 @@ def apply_employee_permission(request):
             payroll_col.update_one(
                 {'_id': p_rec['_id']},
                 {'$set': {
+                    'totalPayDays': total_pay_days,
+                    'earnedGrossSalary': earned_gross,
+                    'earnedPfWage': earned_pf_wage,
+                    'pf': pf_ee,
+                    'earnedEsiWage': earned_esi_wage,
+                    'esi': esi_ee,
                     'lateLopDays': new_late_lop,
                     'lateDeduction': updated_deduction,
                     'lateEventsList': new_events,
                     'lateLopInfo': emp_metric.get('late_lop_info', {}),
                     'lopDays': total_lop,
                     'lopDeduction': absent_lop_ded,
+                    'totalFixedDeductions': p_rec.get('totalFixedDeductions', 0),
+                    'totalVariableDeductions': p_rec.get('totalVariableDeductions', 0),
                     'totalDeductions': total_deductions,
                     'netSalary': net_salary,
                     'hasHodEdits': True if is_hod else p_rec.get('hasHodEdits', False),
