@@ -312,13 +312,16 @@ def create_employee(request):
             'allowances': data.get('salary_allowances') or '',
             'grossSalary': data.get('salary_grossSalary') or '',
             'pfApplicable': bool(data.get('salary_pfApplicable') in [True, 'true', 'True', 1, '1']),
+            'fixedPfWage': data.get('salary_fixedPfWage') or '',
             'pfNumber': data.get('salary_pfNumber') or '',
             'uanNumber': data.get('salary_uanNumber') or data.get('kyc_uanNumber') or '',
             'pfEmployee': data.get('salary_pfEmployee') or '',
             'pfEmployer': data.get('salary_pfEmployer') or '',
             'esiApplicable': bool(data.get('salary_esiApplicable') in [True, 'true', 'True', 1, '1']),
+            'fixedEsiWage': data.get('salary_fixedEsiWage') or '',
             'esiNumber': data.get('salary_esiNumber') or '',
-            'professionalTax': data.get('salary_professionalTax') or '',
+            'professionalTax': data.get('salary_professionalTax') if data.get('salary_professionalTax') not in [None, ''] else '208',
+            'hostelApplicable': bool(data.get('salary_hostelApplicable') in [True, 'true', 'True', 1, '1']),
         }
         fnf_status = {'remarks': data.get('fnf_remarks') or ''}
 
@@ -339,6 +342,8 @@ def create_employee(request):
             'department': data.get('department') or '',
             'designation': data.get('designation') or '',
             'primaryRole': data.get('primaryRole') or '',
+            'organizationUnit': data.get('organizationUnit') or 'Shanmuga Hospital',
+            'organizationCode': data.get('organizationCode') or 'ORG001',
             'additionalRoles': additional_roles,
             'dataEntitlements': data_entitlements,
             'hospitalCode': data.get('hospitalCode') or 'SH001',
@@ -465,13 +470,16 @@ def update_employee(request, employee_id):
             'allowances': data.get('salary_allowances', existing_salary.get('allowances', '')),
             'grossSalary': data.get('salary_grossSalary', existing_salary.get('grossSalary', '')),
             'pfApplicable': bool(data.get('salary_pfApplicable') in [True, 'true', 'True', 1, '1']) if 'salary_pfApplicable' in data else existing_salary.get('pfApplicable', False),
+            'fixedPfWage': data.get('salary_fixedPfWage', existing_salary.get('fixedPfWage', '')),
             'pfNumber': data.get('salary_pfNumber', existing_salary.get('pfNumber', '')),
             'uanNumber': data.get('salary_uanNumber', data.get('kyc_uanNumber', existing_salary.get('uanNumber', existing_kyc.get('uanNumber', '')))),
             'pfEmployee': data.get('salary_pfEmployee', existing_salary.get('pfEmployee', '')),
             'pfEmployer': data.get('salary_pfEmployer', existing_salary.get('pfEmployer', '')),
             'esiApplicable': bool(data.get('salary_esiApplicable') in [True, 'true', 'True', 1, '1']) if 'salary_esiApplicable' in data else existing_salary.get('esiApplicable', False),
+            'fixedEsiWage': data.get('salary_fixedEsiWage', existing_salary.get('fixedEsiWage', '')),
             'esiNumber': data.get('salary_esiNumber', existing_salary.get('esiNumber', '')),
-            'professionalTax': data.get('salary_professionalTax', existing_salary.get('professionalTax', '')),
+            'professionalTax': data.get('salary_professionalTax', existing_salary.get('professionalTax', '208')),
+            'hostelApplicable': bool(data.get('salary_hostelApplicable') in [True, 'true', 'True', 1, '1']) if 'salary_hostelApplicable' in data else existing_salary.get('hostelApplicable', False),
         }
         fnf_status = {'remarks': data.get('fnf_remarks', existing_fnf.get('remarks', ''))}
 
@@ -491,6 +499,8 @@ def update_employee(request, employee_id):
             'department': data.get('department', existing_doc.get('department', '')),
             'designation': data.get('designation', existing_doc.get('designation', '')),
             'primaryRole': data.get('primaryRole', existing_doc.get('primaryRole', '')),
+            'organizationUnit': data.get('organizationUnit', existing_doc.get('organizationUnit', 'Shanmuga Hospital')),
+            'organizationCode': data.get('organizationCode', existing_doc.get('organizationCode', 'ORG001')),
             'additionalRoles': additional_roles,
             'dataEntitlements': data_entitlements,
             'hospitalCode': data.get('hospitalCode', existing_doc.get('hospitalCode', 'SH001')),

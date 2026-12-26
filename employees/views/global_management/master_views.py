@@ -297,3 +297,176 @@ def update_designation(request, desig_code):
         return JsonResponse({"error": str(e)}, status=500)
 
 
+def _get_org_col():
+    return _get_db()['backend_diagnostics_Organizations']
+
+
+def _ensure_default_organizations():
+    col = _get_org_col()
+    if col.count_documents({}) == 0:
+        now_iso = datetime.now(IST).isoformat()
+        defaults = [
+            {"organization_code": "ORG001", "organization_name": "Shanmuga Hospital", "description": "Hospital Staff & Medical", "is_active": True, "created_by": "system", "created_date": now_iso, "lastmodified_by": "system", "lastmodified_date": now_iso},
+            {"organization_code": "ORG002", "organization_name": "Shanmuga Innovations", "description": "IT, Software & Innovations", "is_active": True, "created_by": "system", "created_date": now_iso, "lastmodified_by": "system", "lastmodified_date": now_iso},
+            {"organization_code": "ORG003", "organization_name": "MDC", "description": "Medical & Allied Health College", "is_active": True, "created_by": "system", "created_date": now_iso, "lastmodified_by": "system", "lastmodified_date": now_iso},
+            {"organization_code": "ORG004", "organization_name": "Travellers Inn", "description": "Hospitality & Travellers Inn", "is_active": True, "created_by": "system", "created_date": now_iso, "lastmodified_by": "system", "lastmodified_date": now_iso},
+        ]
+        col.insert_many(defaults)
+    return col
+
+
+@api_view(['GET'])
+@permission_classes([HasRoleAndDataPermission])
+def get_data_organizations(request):
+    """Returns all active organizations (or all when ?include_inactive=true)."""
+    try:
+        col = _ensure_default_organizations()
+        include_inactive = str(request.GET.get('include_inactive', '')).lower() in ['true', '1', 'yes']
+        query = {} if include_inactive else {"is_active": True}
+        items = list(col.find(query, {"_id": 0}).sort("organization_code", 1))
+        return JsonResponse(items, safe=False, status=200)
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([HasRoleAndDataPermission])
+def addnew_organization(request):
+    """Creates a new Organization / Entity with auto-generated ORGxxx code."""
+    try:
+        col = _ensure_default_organizations()
+        org_name = str(request.data.get("organization_name") or request.data.get("name") or "").strip()
+        description = str(request.data.get("description") or "").strip()
+        if not org_name:
+            return JsonResponse({"error": "Organization name is required."}, status=400)
+
+        existing = col.find_one({"organization_name": {"$regex": f"^{re.escape(org_name)}$", "$options": "i"}})
+        if existing:
+            return JsonResponse({"error": f"Organization '{org_name}' already exists."}, status=400)
+
+        org_code = _generate_next_code(col, "ORG", "organization_code")
+        user_id = (
+            request.data.get("created_by") or
+            request.headers.get("auth-user-id") or
+            request.headers.get("X-Employee-ID") or
+            "system"
+        )
+        now_iso = datetime.now(IST).isoformat()
+        doc = {
+            "organization_code": org_code,
+            "organization_name": org_name,
+            "description": description,
+            "is_active": True,
+            "created_by": str(user_id),
+            "created_date": now_iso,
+            "lastmodified_by": str(user_id),
+            "lastmodified_date": now_iso,
+        }
+        col.insert_one(doc)
+        doc.pop("_id", None)
+        return JsonResponse({"message": "Organization created successfully", "data": doc}, status=201)
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=500)
+
+
+@api_view(['PUT', 'PATCH', 'POST'])
+@permission_classes([HasRoleAndDataPermission])
+def update_organization(request, org_code):
+    """Updates an existing Organization name, description, or active status."""
+    try:
+        col = _ensure_default_organizations()
+        existing = col.find_one({"organization_code": {"$regex": f"^{re.escape(org_code)}$", "$options": "i"}})
+        if not existing:
+            return JsonResponse({"error": f"Organization with code {org_code} not found"}, status=404)
+
+        old_name = existing.get("organization_name", "")
+        org_code = existing["organization_code"]
+        update_fields = {}
+        if "organization_name" in request.data:
+            new_name = str(request.data["organization_name"]).strip()
+            if not new_name:
+                return JsonResponse({"error": "Organization name cannot be empty"}, status=400)
+            update_fields["organization_name"] = new_name
+        if "description" in request.data:
+            update_fields["description"] = str(request.data["description"]).strip()
+        if "is_active" in request.data:
+            update_fields["is_active"] = bool(request.data["is_active"])
+
+        user_id = (
+            request.data.get("lastmodified_by") or
+            request.headers.get("auth-user-id") or
+            request.headers.get("X-Employee-ID") or
+            "system"
+        )
+        update_fields["lastmodified_by"] = str(user_id)
+        update_fields["lastmodified_date"] = datetime.now(IST).isoformat()
+
+        col.update_one({"organization_code": org_code}, {"$set": update_fields})
+        if "organization_name" in update_fields and update_fields["organization_name"] != old_name:
+            db = _get_db()
+            db['backend_diagnostics_profile'].update_many(
+                {"organizationCode": org_code},
+                {"$set": {"organizationUnit": update_fields["organization_name"]}}
+            )
+            db['backend_diagnostics_payroll'].update_many(
+                {"organizationCode": org_code, "status": "Draft"},
+                {"$set": {"organizationUnit": update_fields["organization_name"]}}
+            )
+        updated = col.find_one({"organization_code": org_code}, {"_id": 0})
+        return JsonResponse({"message": "Organization updated successfully", "data": updated}, status=200)
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([HasRoleAndDataPermission])
+def bulk_assign_organization(request):
+    """Assigns an Organization Unit to one or more existing employees."""
+    try:
+        db = _get_db()
+        org_col = _ensure_default_organizations()
+        emp_ids = request.data.get("employeeIds") or request.data.get("employee_ids") or []
+        org_code = str(request.data.get("organizationCode") or "").strip()
+        org_name = str(request.data.get("organizationUnit") or request.data.get("organization_name") or "").strip()
+
+        if not emp_ids or not isinstance(emp_ids, list):
+            return JsonResponse({"error": "employeeIds list is required."}, status=400)
+        if not org_code and not org_name:
+            return JsonResponse({"error": "organizationCode or organizationUnit is required."}, status=400)
+
+        org_doc = None
+        if org_code:
+            org_doc = org_col.find_one({"organization_code": {"$regex": f"^{re.escape(org_code)}$", "$options": "i"}})
+        elif org_name:
+            org_doc = org_col.find_one({"organization_name": {"$regex": f"^{re.escape(org_name)}$", "$options": "i"}})
+
+        if org_doc:
+            org_code = org_doc["organization_code"]
+            org_name = org_doc["organization_name"]
+
+        clean_ids = [str(eid).strip() for eid in emp_ids if str(eid).strip()]
+        res = db['backend_diagnostics_profile'].update_many(
+            {"employeeId": {"$in": clean_ids}},
+            {"$set": {
+                "organizationCode": org_code,
+                "organizationUnit": org_name,
+                "lastmodified_date": datetime.now(IST).isoformat(),
+            }}
+        )
+        # Keep existing Draft payroll records in sync
+        db['backend_diagnostics_payroll'].update_many(
+            {"employeeId": {"$in": clean_ids}, "status": "Draft"},
+            {"$set": {"organizationCode": org_code, "organizationUnit": org_name}}
+        )
+        return JsonResponse({
+            "success": True,
+            "message": f"Assigned '{org_name}' to {res.modified_count} employee(s).",
+            "matchedCount": res.matched_count,
+            "modifiedCount": res.modified_count,
+            "organizationCode": org_code,
+            "organizationUnit": org_name,
+        }, status=200)
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=500)
+
+

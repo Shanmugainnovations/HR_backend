@@ -55,12 +55,39 @@ def _get_profile_dept_map(emp_ids):
     return dept_by_emp
 
 
-def _split_leave_days_by_year(start_date, end_date):
+def _get_leave_year_for_date(d=None):
     """
-    Splits a leave's inclusive [start_date, end_date] into {calendar_year: days}.
+    Returns the leave cycle year for a date (cycle runs Dec 26 .. Dec 25).
+    Dates from Dec 26..Dec 31 belong to year + 1 (e.g., Dec 26, 2026 -> 2027).
+    """
+    from datetime import date as _date
+    if d is None:
+        d = _date.today()
+    elif hasattr(d, 'date'):
+        d = d.date()
+    return d.year + 1 if (d.month == 12 and d.day >= 26) else d.year
+
+
+def _get_leave_year_bounds(yr):
+    """
+    Returns inclusive (yr_start, yr_end) date bounds for a leave cycle year:
+    Dec 26 (yr - 1) .. Dec 25 (yr).
     For year 2026, applies the Nov 26, 2026 cutoff (Nov 25 baseline is already in Excel).
     """
     from datetime import date as _date
+    yr_start = _date(yr - 1, 12, 26)
+    if yr == 2026:
+        yr_start = max(yr_start, _date(2026, 11, 26))
+    yr_end = _date(yr, 12, 25)
+    return yr_start, yr_end
+
+
+def _split_leave_days_by_year(start_date, end_date):
+    """
+    Splits a leave's inclusive [start_date, end_date] into {leave_cycle_year: days}.
+    Leave cycle year runs Dec 26 (yr - 1) .. Dec 25 (yr).
+    For year 2026, applies the Nov 26, 2026 cutoff (Nov 25 baseline is already in Excel).
+    """
     if not start_date and not end_date:
         return {}
     s_d = start_date.date() if hasattr(start_date, 'date') else start_date
@@ -70,13 +97,11 @@ def _split_leave_days_by_year(start_date, end_date):
     if e_d < s_d:
         return {}
 
-    cutoff_2026 = _date(2026, 11, 26)
+    start_yr = _get_leave_year_for_date(s_d)
+    end_yr = _get_leave_year_for_date(e_d)
     per_year = {}
-    for yr in range(s_d.year, e_d.year + 1):
-        yr_start = _date(yr, 1, 1)
-        if yr == 2026:
-            yr_start = max(yr_start, cutoff_2026)
-        yr_end = _date(yr, 12, 31)
+    for yr in range(start_yr, end_yr + 1):
+        yr_start, yr_end = _get_leave_year_bounds(yr)
         eff_s = max(s_d, yr_start)
         eff_e = min(e_d, yr_end)
         if eff_e >= eff_s:
@@ -1139,9 +1164,9 @@ def get_leave_balances(request):
         balance_filter = request.query_params.get('balance_filter', 'all')
         export_csv = request.query_params.get('export') == 'csv'
         try:
-            target_year = int(request.query_params.get('year') or datetime.now().year)
+            target_year = int(request.query_params.get('year') or _get_leave_year_for_date())
         except (TypeError, ValueError):
-            target_year = datetime.now().year
+            target_year = _get_leave_year_for_date()
 
         from employees.views.common.utils import get_request_user_hod_departments
         is_hod, hod_assigned_depts = get_request_user_hod_departments(request)
@@ -1230,12 +1255,8 @@ def get_leave_balances(request):
         taken_summary = {}
         if rec_emp_ids:
             try:
-                from datetime import date as _date
-                # Excel baseline is accurate up to 2026-11-25; only count Approved leaves within target_year
-                yr_start = _date(target_year, 1, 1)
-                if target_year == 2026:
-                    yr_start = max(yr_start, _date(2026, 11, 26))
-                yr_end = _date(target_year, 12, 31)
+                # Excel baseline is accurate up to 2026-11-25; only count Approved leaves within target_year cycle (Dec 26 .. Dec 25)
+                yr_start, yr_end = _get_leave_year_bounds(target_year)
 
                 approved_reqs = LeaveRequest.objects.filter(employee_id__in=rec_emp_ids, status='Approved')
                 for req in approved_reqs:
@@ -1499,7 +1520,7 @@ def resolve_employee_leave_quota(profile_doc, db=None, target_year=None):
     from pymongo import MongoClient
 
     if target_year is None:
-        target_year = datetime.now().year
+        target_year = _get_leave_year_for_date()
     target_year = int(target_year)
 
     if db is None:

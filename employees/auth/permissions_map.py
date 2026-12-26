@@ -199,6 +199,14 @@ PAGE_MAPPING = {
     '/_b_a_c_k_e_n_d/HRA/update_department/': 'GL-P-MST-CFG',
     '/_b_a_c_k_e_n_d/HRA/update_designation/.*': 'GL-P-MST-CFG',
     '/_b_a_c_k_e_n_d/HRA/update_designation/': 'GL-P-MST-CFG',
+    '/_b_a_c_k_e_n_d/HRA/get_data_organizations/.*': 'GL-P-BD',
+    '/_b_a_c_k_e_n_d/HRA/get_data_organizations/': 'GL-P-BD',
+    '/_b_a_c_k_e_n_d/HRA/addnew_organization/.*': 'GL-P-MST-CFG',
+    '/_b_a_c_k_e_n_d/HRA/addnew_organization/': 'GL-P-MST-CFG',
+    '/_b_a_c_k_e_n_d/HRA/update_organization/.*': 'GL-P-MST-CFG',
+    '/_b_a_c_k_e_n_d/HRA/update_organization/': 'GL-P-MST-CFG',
+    '/_b_a_c_k_e_n_d/HRA/bulk_assign_organization/.*': 'GL-P-MST-CFG',
+    '/_b_a_c_k_e_n_d/HRA/bulk_assign_organization/': 'GL-P-MST-CFG',
     
     # Shifts & Duty Roster
     '/_b_a_c_k_e_n_d/HRA/shifts/.*': 'HR-P-ROS-MGT',
