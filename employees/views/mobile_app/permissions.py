@@ -133,10 +133,14 @@ def submit_permission_request(request):
         approved_col = db['backend_diagnostics_permissions']
 
         # 1. Check daily limit (only 1 permission per day)
+        active_perm_statuses = [
+            "Pending", "Pending Incharge", "Pending HOD",
+            "Pending AVP", "Pending Admin", "Approved"
+        ]
         existing_today = requests_col.find_one({
             "employee_id": employee_id,
             "date": date_str,
-            "status": {"$in": ["Pending", "Pending Incharge", "Pending HOD", "Approved"]}
+            "status": {"$in": active_perm_statuses}
         })
         if not existing_today:
             existing_today = approved_col.find_one({
@@ -153,7 +157,7 @@ def submit_permission_request(request):
         month_requests = list(requests_col.find({
             "employee_id": employee_id,
             "date": {"$gte": cycle_from, "$lte": cycle_to},
-            "status": {"$in": ["Pending", "Pending Incharge", "Pending HOD", "Approved"]}
+            "status": {"$in": active_perm_statuses}
         }))
         month_approved = list(approved_col.find({
             "employeeId": employee_id,
@@ -320,8 +324,20 @@ def get_my_permission_requests(request):
         if not employee_id:
             return Response({"error": "employee_id is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        now_dt = datetime.now()
-        current_month = request.GET.get('month') or now_dt.strftime('%Y-%m')
+        from employees.views.common.utils import (
+            get_cycle_for_date,
+            get_current_active_cycle,
+            resolve_cycle_range,
+        )
+
+        date_param = str(request.GET.get('date') or '').strip()
+        month_param = str(request.GET.get('month') or '').strip()
+        if date_param:
+            current_month, cycle_from, cycle_to = get_cycle_for_date(date_param)
+        elif month_param:
+            current_month, cycle_from, cycle_to, _ = resolve_cycle_range(month_param)
+        else:
+            current_month, cycle_from, cycle_to, _ = get_current_active_cycle()
 
         db = get_diagnostics_db()
         requests_col = db['employees_permission_requests']
@@ -362,15 +378,19 @@ def get_my_permission_requests(request):
                 "is_avp_request": (r.get('status') == 'Pending Admin'),
             })
 
-        # Calculate quota for the selected month
+        # Calculate quota for the selected attendance cycle (26th to 25th)
+        active_perm_statuses = [
+            "Pending", "Pending Incharge", "Pending HOD",
+            "Pending AVP", "Pending Admin", "Approved"
+        ]
         month_requests = list(requests_col.find({
             "employee_id": employee_id,
-            "month": current_month,
-            "status": {"$in": ["Pending", "Pending Incharge", "Pending HOD", "Approved"]}
+            "date": {"$gte": cycle_from, "$lte": cycle_to},
+            "status": {"$in": active_perm_statuses}
         }))
         month_approved = list(approved_col.find({
             "employeeId": employee_id,
-            "$or": [{"month": current_month}, {"date": {"$regex": f"^{current_month}"}}]
+            "date": {"$gte": cycle_from, "$lte": cycle_to}
         }))
 
         counted_dates = set()
@@ -388,7 +408,9 @@ def get_my_permission_requests(request):
                 "max": 2,
                 "used": quota_used,
                 "remaining": quota_remaining,
-                "month": current_month
+                "month": current_month,
+                "cycle_from": cycle_from,
+                "cycle_to": cycle_to,
             }
         }, status=status.HTTP_200_OK)
 
