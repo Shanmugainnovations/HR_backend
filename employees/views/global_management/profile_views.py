@@ -408,7 +408,7 @@ def create_employee(request):
         return Response({'error': f"Server error: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-@api_view(['PUT'])
+@api_view(['PUT', 'PATCH', 'POST'])
 @permission_classes([HasRoleAndDataPermission])
 def update_employee(request, employee_id):
     try:
@@ -416,11 +416,12 @@ def update_employee(request, employee_id):
         _db = _client[os.environ.get('GLOBAL_DB_NAME', 'Global')]
         _profiles_col = _db['backend_diagnostics_profile']
 
-        existing_doc = _profiles_col.find_one({'employeeId': str(employee_id)})
+        emp_id_str = str(employee_id).strip()
+        existing_doc = _profiles_col.find_one({'$or': [{'employeeId': emp_id_str}, {'employee_id': emp_id_str}]})
         if not existing_doc:
             return Response({'success': False, 'error': f'Employee with ID {employee_id} not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        data = request.data.copy()
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
         lastmodified_by = data.get('auth-user-id') or data.get('employee_id') or 'system'
 
         additional_roles = parse_array_field(data.get('additionalRoles')) if 'additionalRoles' in data else existing_doc.get('additionalRoles', [])
@@ -521,8 +522,8 @@ def update_employee(request, employee_id):
             'lastmodified_date': now_ist,
         }
 
-        _profiles_col.update_one({'employeeId': str(employee_id)}, {'$set': update_fields})
-        updated_doc = _profiles_col.find_one({'employeeId': str(employee_id)}, {'_id': 0})
+        _profiles_col.update_one({'_id': existing_doc['_id']}, {'$set': update_fields})
+        updated_doc = _profiles_col.find_one({'_id': existing_doc['_id']}, {'_id': 0})
 
         # Re-provision/update leave balance if department/designation/isDoctor changed
         try:
